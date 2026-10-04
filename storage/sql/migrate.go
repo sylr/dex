@@ -509,6 +509,24 @@ var migrations = []migration{
 	},
 	{
 		stmts: []string{
+			`
+			alter table auth_code
+				add column claims_picture text not null default '';`,
+			`
+			alter table auth_request
+				add column claims_picture text not null default '';`,
+			`
+			alter table refresh_token
+				add column claims_picture text not null default '';`,
+			`
+			alter table user_identity
+				add column claims_picture text not null default '';`,
+		},
+	},
+	{
+		// Upstream's connector_data step, placed after the picture step so that
+		// databases migrated by v2.46+sylr keep their migration numbering.
+		stmts: []string{
 			`alter table auth_session add column connector_data bytea;`,
 		},
 	},

@@ -218,7 +218,7 @@ func (h *Handler) construct(ctx context.Context) (Document, error) {
 		AuthMethods:       []string{"client_secret_basic", "client_secret_post"},
 		Claims: []string{
 			"iss", "sub", "aud", "iat", "exp", "email", "email_verified",
-			"locale", "name", "preferred_username", "at_hash", "groups",
+			"locale", "name", "preferred_username", "picture", "at_hash", "groups",
 			"federated_claims",
 		},
 	}

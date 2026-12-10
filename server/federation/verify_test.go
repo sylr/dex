@@ -482,3 +482,45 @@ func TestFetchErrorsAreGeneric(t *testing.T) {
 		}
 	}
 }
+
+// TestStalledSourceDoesNotDelayOthers checks that a credential whose keys
+// cannot be fetched does not delay another credential with the same issuer and
+// subject whose keys are held.
+func TestStalledSourceDoesNotDelayOthers(t *testing.T) {
+	stalledSigner, west := newRSASigner(t, "east"), newRSASigner(t, "west")
+	srv := newIssuerServer(t, stalledSigner)
+	release := make(chan struct{})
+	srv.beforeKeys.Store(func() { <-release })
+	t.Cleanup(func() { close(release) })
+
+	v := newVerifier(t, &clock{now: epoch},
+		Credential{Issuer: k8sIssuer, Subject: subject, JWKSURL: srv.URL + "/openid/v1/jwks", CAFile: srv.caFile},
+		Credential{Issuer: k8sIssuer, Subject: subject, JWKSFile: writeFile(t, "west.json", jwks(t, west))},
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := v.VerifyClientAssertion(ctx, clientID, west.sign(t, claimsAt(epoch))); err != nil {
+		t.Errorf("token of the reachable cluster: %v", err)
+	}
+}
+
+// TestUnavailableKeys checks that keys that cannot be had are reported as
+// unavailable, not as a refused token.
+func TestUnavailableKeys(t *testing.T) {
+	s := newRSASigner(t, "rsa")
+	srv := newIssuerServer(t, s)
+	srv.Close()
+	v := newVerifier(t, &clock{now: epoch}, Credential{Issuer: k8sIssuer, Subject: subject, JWKSURL: srv.URL + "/openid/v1/jwks", CAFile: srv.caFile})
+	err := v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, claimsAt(epoch)))
+	var unavailable interface{ Unavailable() bool }
+	if !errors.As(err, &unavailable) || !unavailable.Unavailable() {
+		t.Errorf("error %v is not reported as unavailable", err)
+	}
+
+	// A token the keys refuse is not.
+	file := newVerifier(t, &clock{now: epoch}, Credential{Issuer: k8sIssuer, Subject: subject, JWKSFile: writeFile(t, "jwks.json", jwks(t, s))})
+	err = file.VerifyClientAssertion(t.Context(), clientID, newRSASigner(t, "rsa").sign(t, claimsAt(epoch)))
+	if err == nil || errors.As(err, &unavailable) {
+		t.Errorf("refused token reported as %v", err)
+	}
+}

@@ -3,6 +3,7 @@ package grants
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -268,6 +269,49 @@ func TestAuthenticateClientWithoutAssertionVerifier(t *testing.T) {
 	s := memory.New(logger)
 	require.NoError(t, s.CreateClient(t.Context(), storage.Client{ID: "federated"}))
 	_, oerr := AuthenticateClient(t.Context(), s, logger, nil, ClientAuth{ID: "federated", Method: ClientAuthJWTAssertion, Assertion: "jwt"})
+	require.NotNil(t, oerr)
+	require.Equal(t, oauth2.InvalidClient, oerr.Type)
+}
+
+// unavailableAssertions cannot verify any assertion now.
+type unavailableAssertions struct{}
+
+type unavailableError struct{}
+
+func (unavailableError) Error() string     { return "keys unavailable" }
+func (unavailableError) Unavailable() bool { return true }
+
+func (unavailableAssertions) VerifyClientAssertion(context.Context, string, string) error {
+	return fmt.Errorf("verify: %w", unavailableError{})
+}
+
+func TestAuthenticateClientAssertionUnavailable(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	s := memory.New(logger)
+	require.NoError(t, s.CreateClient(t.Context(), storage.Client{ID: "federated"}))
+	_, oerr := AuthenticateClient(t.Context(), s, logger, unavailableAssertions{}, ClientAuth{ID: "federated", Method: ClientAuthJWTAssertion, Assertion: "jwt"})
+	require.NotNil(t, oerr)
+	// Not invalid_client: the client must not discard its assertion.
+	require.Equal(t, oauth2.ServerError, oerr.Type)
+	require.Equal(t, http.StatusServiceUnavailable, oerr.Status)
+	require.Positive(t, oerr.RetryAfter)
+}
+
+// foldingStorage finds clients by ID ignoring case, as some databases do.
+type foldingStorage struct{ storage.Storage }
+
+func (s foldingStorage) GetClient(ctx context.Context, id string) (storage.Client, error) {
+	return s.Storage.GetClient(ctx, strings.ToLower(id))
+}
+
+func TestAuthenticateClientAssertionRequiresExactID(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	s := memory.New(logger)
+	require.NoError(t, s.CreateClient(t.Context(), storage.Client{ID: "federated"}))
+	// The verifier would accept the assertion for the client the storage
+	// returns, but not for the ID that was sent.
+	assertions := fakeAssertions{"federated": "jwt"}
+	_, oerr := AuthenticateClient(t.Context(), foldingStorage{s}, logger, assertions, ClientAuth{ID: "FEDERATED", Method: ClientAuthJWTAssertion, Assertion: "jwt"})
 	require.NotNil(t, oerr)
 	require.Equal(t, oauth2.InvalidClient, oerr.Type)
 }

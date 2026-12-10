@@ -183,7 +183,7 @@ func New(c Config) (*Verifier, error) {
 			keys, ok := sources[key]
 			if !ok {
 				var err error
-				if keys, err = newKeySet(cred, now); err != nil {
+				if keys, err = newKeySet(cred, now, logger); err != nil {
 					return nil, fmt.Errorf("federation: federatedCredentials[%d] of client %s: %v", i, label, err)
 				}
 				sources[key] = keys
@@ -194,7 +194,7 @@ func New(c Config) (*Verifier, error) {
 	return v, nil
 }
 
-func newKeySet(c Credential, now func() time.Time) (*keySet, error) {
+func newKeySet(c Credential, now func() time.Time, logger *slog.Logger) (*keySet, error) {
 	if c.JWKSFile != "" {
 		// Read the file now, so that a mistake fails at startup.
 		keys, err := fileKeys(c.JWKSFile)(context.Background())
@@ -205,10 +205,11 @@ func newKeySet(c Credential, now func() time.Time) (*keySet, error) {
 			return nil, fmt.Errorf("%s holds no RS256 or ES256 public signing key", c.JWKSFile)
 		}
 		return &keySet{
-			name:  c.JWKSFile,
-			fetch: fileKeys(c.JWKSFile),
-			now:   now,
-			snap:  &snapshot{keys: keys, fetchedAt: now()},
+			name:   c.JWKSFile,
+			fetch:  fileKeys(c.JWKSFile),
+			now:    now,
+			logger: logger,
+			snap:   &snapshot{keys: keys, fetchedAt: now()},
 		}, nil
 	}
 	client, err := newHTTPClient(c.CAFile)
@@ -216,14 +217,9 @@ func newKeySet(c Credential, now func() time.Time) (*keySet, error) {
 		return nil, fmt.Errorf("caFile: %v", err)
 	}
 	if c.JWKSURL != "" {
-		return &keySet{name: redactURL(c.JWKSURL), fetch: urlKeys(client, c.JWKSURL), now: now}, nil
+		return &keySet{name: redactURL(c.JWKSURL), fetch: urlKeys(client, c.JWKSURL), now: now, logger: logger}, nil
 	}
-	return &keySet{name: redactURL(c.Issuer), fetch: discoveredKeys(client, c.Issuer), now: now}, nil
-}
-
-// HasCredentials reports whether a client has federated credentials.
-func (v *Verifier) HasCredentials(clientID string) bool {
-	return len(v.clients[clientID]) > 0
+	return &keySet{name: redactURL(c.Issuer), fetch: discoveredKeys(client, c.Issuer), now: now, logger: logger}, nil
 }
 
 // claims are the claims of a client assertion that are checked, read by their
@@ -302,13 +298,29 @@ func (v *Verifier) VerifyClientAssertion(ctx context.Context, clientID, assertio
 		return err
 	}
 
-	var errs []error
-	matched := false
+	var matching []credential
 	for _, cred := range creds {
-		if cred.Issuer != unverified.issuer || cred.Subject != unverified.subject {
-			continue
+		if cred.Issuer == unverified.issuer && cred.Subject == unverified.subject {
+			matching = append(matching, cred)
 		}
-		matched = true
+	}
+	if len(matching) == 0 {
+		return fmt.Errorf("no federated credential of the client trusts issuer %s and subject %s", clip(unverified.issuer), clip(unverified.subject))
+	}
+
+	// Credentials that share issuer and subject are told apart by their
+	// keys, for example the same service account in two clusters. Try the
+	// keys each already holds first, so that one source that cannot be
+	// reached does not delay the others.
+	for _, cred := range matching {
+		payload := cred.keys.verifyCached(jws)
+		if payload != nil && v.checkClaims(cred.Credential, payload) == nil {
+			return nil
+		}
+	}
+
+	var errs []error
+	for _, cred := range matching {
 		payload, err := cred.keys.verify(ctx, jws)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -322,9 +334,6 @@ func (v *Verifier) VerifyClientAssertion(ctx context.Context, clientID, assertio
 			continue
 		}
 		return nil
-	}
-	if !matched {
-		return fmt.Errorf("no federated credential of the client trusts issuer %s and subject %s", clip(unverified.issuer), clip(unverified.subject))
 	}
 	return errors.Join(errs...)
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -54,9 +55,10 @@ const (
 // read a published snapshot of the keys; a fetch runs in its own goroutine,
 // shared by all the callers that wait for it, and never holds the lock.
 type keySet struct {
-	name  string // for errors: the source of the keys, without query
-	fetch func(ctx context.Context) ([]jose.JSONWebKey, error)
-	now   func() time.Time
+	name   string // for errors: the source of the keys, without query
+	fetch  func(ctx context.Context) ([]jose.JSONWebKey, error)
+	now    func() time.Time
+	logger *slog.Logger
 
 	mu        sync.Mutex
 	snap      *snapshot     // the last keys fetched, nil before the first
@@ -97,6 +99,24 @@ func (s *keySet) verify(ctx context.Context, jws *jose.JSONWebSignature) ([]byte
 		}
 	}
 	return nil, fmt.Errorf("no key of %s verifies the signature", s.name)
+}
+
+// verifyCached returns the payload of jws if one of the keys already held,
+// and not older than keysMaxAge, signed it. It never waits, but starts a
+// fetch in the background after keysRefreshAhead, as keys does.
+func (s *keySet) verifyCached(jws *jose.JSONWebSignature) []byte {
+	s.mu.Lock()
+	now := s.now()
+	snap := s.snap
+	if snap != nil && now.Sub(snap.fetchedAt) >= keysRefreshAhead {
+		s.startFetchLocked(now)
+	}
+	s.mu.Unlock()
+	if snap == nil || now.Sub(snap.fetchedAt) >= keysMaxAge {
+		return nil
+	}
+	payload, _ := verifyWith(snap.keys, jws)
+	return payload
 }
 
 // published returns the keys as they are, without fetching.
@@ -177,6 +197,11 @@ func (s *keySet) startFetchLocked(now time.Time) bool {
 		s.fetchErr = err
 		if err == nil {
 			s.snap = &snapshot{keys: keys, fetchedAt: s.attemptAt}
+		} else if s.snap != nil && s.attemptAt.Sub(s.snap.fetchedAt) < keysMaxStale {
+			s.logger.Warn("federated keys could not be fetched: using the keys fetched before",
+				"source", s.name, "fetched_at", s.snap.fetchedAt.UTC(), "until", s.snap.fetchedAt.Add(keysMaxStale).UTC(), "err", err)
+		} else {
+			s.logger.Error("federated keys could not be fetched", "source", s.name, "err", err)
 		}
 		s.inflight = nil
 		close(done)
@@ -189,12 +214,22 @@ func (s *keySet) startFetchLocked(now time.Time) bool {
 func (s *keySet) usableLocked(now time.Time) (*snapshot, error) {
 	if s.snap == nil || now.Sub(s.snap.fetchedAt) >= keysMaxStale {
 		if s.fetchErr != nil {
-			return nil, fmt.Errorf("get keys of %s: %w", s.name, s.fetchErr)
+			return nil, unavailableError{fmt.Errorf("get keys of %s: %w", s.name, s.fetchErr)}
 		}
-		return nil, fmt.Errorf("no keys of %s", s.name)
+		return nil, unavailableError{fmt.Errorf("no keys of %s", s.name)}
 	}
 	return s.snap, nil
 }
+
+// unavailableError says that the keys to verify a token with are not
+// available: the token was not found invalid, and may well be valid.
+type unavailableError struct{ err error }
+
+func (e unavailableError) Error() string { return e.err.Error() }
+func (e unavailableError) Unwrap() error { return e.err }
+
+// Unavailable reports that verification may succeed later.
+func (unavailableError) Unavailable() bool { return true }
 
 // verifyWith returns the payload of jws if one of keys signed it. A key is
 // tried only if its key ID and algorithm, when set, match the token's. known

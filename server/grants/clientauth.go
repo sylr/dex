@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/dexidp/dex/server/oauth2"
 	"github.com/dexidp/dex/storage"
@@ -199,7 +201,26 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 			logger.InfoContext(ctx, "client assertions are not supported", "client_id", client.ID)
 			break
 		}
+		// A storage that matches IDs loosely, for example ignoring case,
+		// could return another client than the one whose credentials
+		// verify the assertion: they must be the same.
+		if client.ID != auth.ID {
+			logger.InfoContext(ctx, "client assertion for a client with another ID", "client_id", client.ID)
+			break
+		}
 		if err := assertions.VerifyClientAssertion(ctx, client.ID, auth.Assertion); err != nil {
+			var unavailable interface{ Unavailable() bool }
+			if errors.As(err, &unavailable) && unavailable.Unavailable() {
+				// Not a refusal: the client should keep its assertion
+				// and try again, not treat it as revoked.
+				logger.WarnContext(ctx, "client assertion cannot be verified now", "client_id", client.ID, "err", err)
+				return storage.Client{}, &oauth2.Error{
+					Type:        oauth2.ServerError,
+					Description: "The client assertion cannot be verified now.",
+					Status:      http.StatusServiceUnavailable,
+					RetryAfter:  assertionRetryAfter,
+				}
+			}
 			logger.InfoContext(ctx, "invalid client assertion", "client_id", client.ID, "err", err)
 			break
 		}
@@ -209,6 +230,10 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 	}
 	return storage.Client{}, invalidClient
 }
+
+// assertionRetryAfter is the Retry-After of a 503 for an assertion that
+// cannot be verified now.
+const assertionRetryAfter = 30 * time.Second
 
 // fingerprint returns a short hash of an untrusted value, to log it without
 // its content.

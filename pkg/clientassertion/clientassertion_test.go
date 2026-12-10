@@ -1,0 +1,216 @@
+package clientassertion
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/oauth2"
+)
+
+func writeAssertion(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+type recorded struct {
+	method        string
+	path          string
+	authorization string
+	form          url.Values
+}
+
+// newServer records every request and answers token requests with a token.
+func newServer(t *testing.T, handle func(w http.ResponseWriter, r *http.Request) bool) (*httptest.Server, *[]recorded) {
+	t.Helper()
+	var reqs []recorded
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		form, _ := url.ParseQuery(string(body))
+		reqs = append(reqs, recorded{r.Method, r.URL.Path, r.Header.Get("Authorization"), form})
+		if handle != nil && handle(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"access_token":"at","refresh_token":"rt","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &reqs
+}
+
+func oauth2Config(srv *httptest.Server) *oauth2.Config {
+	return &oauth2.Config{
+		ClientID: "dex-a",
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   srv.URL + "/auth",
+			TokenURL:  srv.URL + "/token",
+			AuthStyle: oauth2.AuthStyleInParams,
+		},
+		RedirectURL: "https://dex-a.example.com/callback",
+	}
+}
+
+func TestReadFile(t *testing.T) {
+	if got, err := ReadFile(writeAssertion(t, "  jwt\n")); err != nil || got != "jwt" {
+		t.Errorf("ReadFile = %q, %v; want %q, nil", got, err, "jwt")
+	}
+	if _, err := ReadFile(writeAssertion(t, " \n")); err == nil {
+		t.Error("ReadFile of a blank file: want an error")
+	}
+	if _, err := ReadFile(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("ReadFile of a missing file: want an error")
+	}
+}
+
+func TestNewHTTPClientArguments(t *testing.T) {
+	for _, tc := range []struct{ tokenURL, path string }{
+		{"https://idp.example.com/token", ""},
+		{"/token", "/var/run/token"},
+		{"://bad", "/var/run/token"},
+	} {
+		if _, err := NewHTTPClient(nil, tc.tokenURL, tc.path); err == nil {
+			t.Errorf("NewHTTPClient(nil, %q, %q): want an error", tc.tokenURL, tc.path)
+		}
+	}
+}
+
+func TestExchangeAndRefreshSendAssertion(t *testing.T) {
+	srv, reqs := newServer(t, nil)
+	path := writeAssertion(t, "first\n")
+	cfg := oauth2Config(srv)
+	cfg.ClientSecret = "must-not-be-sent"
+
+	client, err := NewHTTPClient(srv.Client(), cfg.Endpoint.TokenURL, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+
+	tok, err := cfg.Exchange(ctx, "code", oauth2.VerifierOption("verifier"))
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+
+	// The platform rotates the file: the next request must send the new token.
+	if err := os.WriteFile(path, []byte("second"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok.Expiry = time.Now().Add(-time.Hour)
+	if _, err := cfg.TokenSource(ctx, tok).Token(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	if len(*reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(*reqs))
+	}
+	for i, want := range []struct{ assertion, grantType string }{
+		{"first", "authorization_code"},
+		{"second", "refresh_token"},
+	} {
+		r := (*reqs)[i]
+		if got := r.form.Get("client_assertion"); got != want.assertion {
+			t.Errorf("request %d: client_assertion = %q, want %q", i, got, want.assertion)
+		}
+		if got := r.form.Get("client_assertion_type"); got != TypeJWTBearer {
+			t.Errorf("request %d: client_assertion_type = %q", i, got)
+		}
+		if got := r.form.Get("grant_type"); got != want.grantType {
+			t.Errorf("request %d: grant_type = %q, want %q", i, got, want.grantType)
+		}
+		if got := r.form.Get("client_id"); got != "dex-a" {
+			t.Errorf("request %d: client_id = %q", i, got)
+		}
+		if r.form.Has("client_secret") || r.authorization != "" {
+			t.Errorf("request %d sent a secret: form %v, Authorization %q", i, r.form, r.authorization)
+		}
+	}
+	if got := (*reqs)[0].form.Get("code_verifier"); got != "verifier" {
+		t.Errorf("code_verifier = %q, want it kept", got)
+	}
+}
+
+func TestOnlyTokenEndpointPostsAreChanged(t *testing.T) {
+	srv, reqs := newServer(t, nil)
+	client, err := NewHTTPClient(srv.Client(), srv.URL+"/token", writeAssertion(t, "jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(path, contentType string) {
+		resp, err := client.Post(srv.URL+path, contentType, strings.NewReader("a=b"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	resp, err := client.Get(srv.URL + "/token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	post("/token/other", "application/x-www-form-urlencoded")
+	post("/token", "application/json")
+	post("/userinfo", "application/x-www-form-urlencoded")
+
+	for _, r := range *reqs {
+		if r.form.Has("client_assertion") {
+			t.Errorf("%s %s got an assertion", r.method, r.path)
+		}
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	srv, reqs := newServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/token" {
+			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+			return true
+		}
+		return false
+	})
+	cfg := oauth2Config(srv)
+	client, err := NewHTTPClient(srv.Client(), cfg.Endpoint.TokenURL, writeAssertion(t, "jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+
+	if _, err := cfg.Exchange(ctx, "code"); err == nil {
+		t.Error("Exchange succeeded through a redirect")
+	}
+	for _, r := range *reqs {
+		if r.path != "/token" {
+			t.Errorf("redirect followed to %s", r.path)
+		}
+	}
+}
+
+func TestUnreadableAssertionFailsTheRequest(t *testing.T) {
+	srv, reqs := newServer(t, nil)
+	path := writeAssertion(t, "jwt")
+	cfg := oauth2Config(srv)
+	client, err := NewHTTPClient(srv.Client(), cfg.Endpoint.TokenURL, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+	if _, err := cfg.Exchange(ctx, "code"); err == nil {
+		t.Error("Exchange succeeded without an assertion")
+	}
+	if len(*reqs) != 0 {
+		t.Errorf("sent %d requests without an assertion", len(*reqs))
+	}
+}

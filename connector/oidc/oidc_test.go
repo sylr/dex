@@ -16,6 +16,8 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -1288,6 +1290,78 @@ func oidcTestMux(tok map[string]interface{}, idTokenDesired bool, userInfoOverri
 	})
 
 	return mux, nil
+}
+
+// TestClientAssertion verifies that a connector configured with
+// clientAssertion authenticates the code exchange and the refresh with the
+// file's current content, and never sends a secret.
+func TestClientAssertion(t *testing.T) {
+	mux, err := oidcTestMux(map[string]interface{}{"sub": "subvalue", "name": "namevalue"}, true)
+	require.NoError(t, err)
+
+	type tokenRequest struct {
+		authorization string
+		form          url.Values
+	}
+	var tokenRequests []tokenRequest
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			require.NoError(t, r.ParseForm())
+			tokenRequests = append(tokenRequests, tokenRequest{r.Header.Get("Authorization"), r.PostForm})
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	defer testServer.Close()
+
+	assertionPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(assertionPath, []byte("first-jwt\n"), 0o600))
+
+	conn, err := newConnector(Config{
+		Issuer:          testServer.URL,
+		ClientID:        "clientID",
+		ClientAssertion: assertionPath,
+		Scopes:          []string{"openid", "offline_access"},
+		RedirectURI:     fmt.Sprintf("%s/callback", testServer.URL),
+		GetUserInfo:     true,
+	})
+	require.NoError(t, err)
+
+	req, err := newRequestWithAuthCode(testServer.URL, "someCode")
+	require.NoError(t, err)
+	identity, err := conn.HandleCallback(connector.Scopes{OfflineAccess: true}, nil, req)
+	require.NoError(t, err)
+	require.Equal(t, "subvalue", identity.UserID)
+
+	// The kubelet rotates the projected token in place.
+	require.NoError(t, os.WriteFile(assertionPath, []byte("second-jwt"), 0o600))
+	_, err = conn.Refresh(t.Context(), connector.Scopes{OfflineAccess: true}, connector.Identity{
+		ConnectorData: []byte(`{"RefreshToken":"asdf"}`),
+	})
+	require.NoError(t, err)
+
+	require.Len(t, tokenRequests, 2)
+	for i, want := range []struct{ grantType, assertion string }{
+		{"authorization_code", "first-jwt"},
+		{"refresh_token", "second-jwt"},
+	} {
+		got := tokenRequests[i]
+		require.Equal(t, want.grantType, got.form.Get("grant_type"))
+		require.Equal(t, want.assertion, got.form.Get("client_assertion"))
+		require.Equal(t, "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", got.form.Get("client_assertion_type"))
+		require.Equal(t, "clientID", got.form.Get("client_id"))
+		require.False(t, got.form.Has("client_secret"), "client_secret sent")
+		require.Empty(t, got.authorization, "Authorization header sent")
+	}
+}
+
+func TestClientAssertionExclusiveWithSecret(t *testing.T) {
+	_, err := newConnector(Config{
+		Issuer:          "https://idp.example.com",
+		ClientID:        "clientID",
+		ClientSecret:    "clientSecret",
+		ClientAssertion: "/var/run/secrets/tokens/token",
+	})
+	require.ErrorContains(t, err, "exclusive")
 }
 
 func setupServer(tok map[string]interface{}, idTokenDesired bool, userInfoOverride ...map[string]interface{}) (*httptest.Server, error) {

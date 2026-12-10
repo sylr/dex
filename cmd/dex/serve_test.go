@@ -377,7 +377,7 @@ func TestResolveStaticClients(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			policies := make(map[string]grants.IDJAGPolicy)
-			federated := make(map[string][]federation.Credential)
+			federated := make(map[string]federation.Client)
 			got, err := resolveStaticClients(slog.New(slog.DiscardHandler), tt.clients, policies, federated)
 			if tt.errContains != "" {
 				require.ErrorContains(t, err, tt.errContains)
@@ -397,7 +397,7 @@ func TestResolveStaticClients(t *testing.T) {
 		_, err := resolveStaticClients(slog.New(slog.DiscardHandler), []staticClient{{
 			Client:      storage.Client{IDEnv: idEnv, Name: "A", Secret: "s"},
 			IDJAGPolicy: &IDJAGPolicy{AllowedAudiences: []string{"aud"}},
-		}}, policies, make(map[string][]federation.Credential))
+		}}, policies, make(map[string]federation.Client))
 		require.NoError(t, err)
 		assert.Equal(t, map[string]grants.IDJAGPolicy{envID: {AllowedAudiences: []string{"aud"}}}, policies)
 	})
@@ -421,27 +421,33 @@ func TestResolveFederatedStaticClients(t *testing.T) {
 	tests := []struct {
 		name        string
 		client      staticClient
-		want        map[string][]federation.Credential
+		want        map[string]federation.Client
 		errContains string
 	}{
 		{
 			name:   "no secret needed",
 			client: staticClient{Client: storage.Client{IDEnv: idEnv, Name: "A"}, FederatedCredentials: []FederatedCredential{cred}},
-			want: map[string][]federation.Credential{"env-id": {{
-				Issuer:      cred.Issuer,
-				Subject:     cred.Subject,
-				JWKSURL:     cred.JWKSURL,
-				MaxTokenAge: 30 * time.Minute,
-			}}},
+			want: map[string]federation.Client{"env-id": {
+				Label: `staticClients[0] (name "A", idEnv "` + idEnv + `")`,
+				Credentials: []federation.Credential{{
+					Issuer:      cred.Issuer,
+					Subject:     cred.Subject,
+					JWKSURL:     cred.JWKSURL,
+					MaxTokenAge: 30 * time.Minute,
+				}},
+			}},
 		},
 		{
 			name:   "secret kept for a migration",
 			client: staticClient{Client: storage.Client{ID: "a", Name: "A", Secret: "s"}, FederatedCredentials: with(func(c *FederatedCredential) { c.MaxTokenAge = "" })},
-			want: map[string][]federation.Credential{"a": {{
-				Issuer:  cred.Issuer,
-				Subject: cred.Subject,
-				JWKSURL: cred.JWKSURL,
-			}}},
+			want: map[string]federation.Client{"a": {
+				Label: `staticClients[0] (name "A", id "a")`,
+				Credentials: []federation.Credential{{
+					Issuer:  cred.Issuer,
+					Subject: cred.Subject,
+					JWKSURL: cred.JWKSURL,
+				}},
+			}},
 		},
 		{
 			name:        "public client",
@@ -471,7 +477,7 @@ func TestResolveFederatedStaticClients(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			federated := make(map[string][]federation.Credential)
+			federated := make(map[string]federation.Client)
 			_, err := resolveStaticClients(slog.New(slog.DiscardHandler), []staticClient{tt.client}, make(map[string]grants.IDJAGPolicy), federated)
 			if tt.errContains != "" {
 				require.ErrorContains(t, err, tt.errContains)

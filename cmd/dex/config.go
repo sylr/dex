@@ -248,8 +248,24 @@ type FederatedCredential struct {
 	JWKSFile string `json:"jwksFile,omitempty"`
 	// CAFile holds the certificates that verify the discovery and JWKS URLs.
 	CAFile string `json:"caFile,omitempty"`
-	// MaxTokenAge is how old a token may be, such as "1h", the default.
+	// MaxTokenAge is how old a token may be, such as "1h", the default. It
+	// must exceed 80% of the projected token's expirationSeconds.
 	MaxTokenAge string `json:"maxTokenAge,omitempty"`
+}
+
+// UnmarshalJSON refuses unknown fields, whatever the config's setting: a
+// misspelled jwksFile would make dex trust the keys discovery finds, maybe
+// another cluster's, and a misspelled serviceAccountUID would drop the check.
+func (c *FederatedCredential) UnmarshalJSON(b []byte) error {
+	type plain FederatedCredential
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var p plain
+	if err := dec.Decode(&p); err != nil {
+		return fmt.Errorf("federatedCredentials: %v", err)
+	}
+	*c = FederatedCredential(p)
+	return nil
 }
 
 func (c FederatedCredential) credential() (federation.Credential, error) {

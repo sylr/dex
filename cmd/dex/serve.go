@@ -224,7 +224,7 @@ func runServe(options serveOptions) error {
 	logger.Info("config storage", "storage_type", c.Storage.Type)
 
 	idJAGPolicies := make(map[string]grants.IDJAGPolicy)
-	federated := make(map[string][]federation.Credential)
+	federated := make(map[string]federation.Client)
 	if len(c.StaticClients) > 0 {
 		clients, err := resolveStaticClients(logger, c.StaticClients, idJAGPolicies, federated)
 		if err != nil {
@@ -968,7 +968,7 @@ func buildMFAProviders(authenticators []MFAAuthenticator, issuerURL string, logg
 //
 // Errors identify a client by its position, name and either its literal id or
 // its idEnv variable name, never by a value read from the environment.
-func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy, federated map[string][]federation.Credential) ([]storage.Client, error) {
+func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy, federated map[string]federation.Client) ([]storage.Client, error) {
 	clients := make([]storage.Client, len(staticClients))
 	seen := make(map[string]int, len(staticClients))
 	for i, sc := range staticClients {
@@ -1018,7 +1018,7 @@ func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJ
 				}
 				creds[j] = cred
 			}
-			federated[client.ID] = creds
+			federated[client.ID] = federation.Client{Label: desc, Credentials: creds}
 		} else if client.Secret == "" && !client.Public {
 			return nil, fmt.Errorf("invalid config: Secret, SecretEnv or federatedCredentials field is required for client %s", desc)
 		}

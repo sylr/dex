@@ -13,7 +13,6 @@
 package federation
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,9 +30,17 @@ const (
 	// its lifetime, at most 24 hours: a default projected token, valid for an
 	// hour, is replaced after 48 minutes.
 	DefaultMaxTokenAge = time.Hour
+	// maxMaxTokenAge bounds MaxTokenAge: the kubelet replaces a projected
+	// token within a day, whatever its lifetime.
+	maxMaxTokenAge = 7 * 24 * time.Hour
 	// clockSkew is the difference tolerated between dex's clock and the
 	// issuer's.
 	clockSkew = 30 * time.Second
+	// maxAssertionSize bounds the encoded assertion: a Kubernetes token is
+	// about a kilobyte.
+	maxAssertionSize = 16 << 10
+	// maxLoggedClaim bounds the unverified claims quoted in errors.
+	maxLoggedClaim = 128
 )
 
 // algorithms are the signature algorithms accepted: those Kubernetes uses.
@@ -63,7 +70,9 @@ type Credential struct {
 
 	// MaxTokenAge is how long after its iat a token is accepted; zero means
 	// DefaultMaxTokenAge. It bounds the use of a token whose expiry
-	// kube-apiserver extended to a year.
+	// kube-apiserver extended to a year. It must cover the time the kubelet
+	// keeps a token, 80% of the projected expirationSeconds, and the time a
+	// client caches it: raise it for projections longer than an hour.
 	MaxTokenAge time.Duration
 }
 
@@ -80,6 +89,8 @@ func (c Credential) Validate() error {
 		return errors.New("caFile has no use with jwksFile")
 	case c.MaxTokenAge < 0:
 		return errors.New("maxTokenAge must not be negative")
+	case c.MaxTokenAge > maxMaxTokenAge:
+		return fmt.Errorf("maxTokenAge must not exceed %s", maxMaxTokenAge)
 	}
 	if c.JWKSURL != "" {
 		if err := checkURL(c.JWKSURL); err != nil {
@@ -94,12 +105,21 @@ func (c Credential) Validate() error {
 	return nil
 }
 
+// Client is a client's federated credentials.
+type Client struct {
+	// Label names the client in errors, for example by its place in the
+	// configuration: the client ID may come from the environment and must
+	// not be printed.
+	Label       string
+	Credentials []Credential
+}
+
 // Config configures a Verifier.
 type Config struct {
 	// Audience is dex's issuer URL: the only audience accepted.
 	Audience string
 	// Clients maps client IDs to their federated credentials.
-	Clients map[string][]Credential
+	Clients map[string]Client
 	Logger  *slog.Logger
 	// Now returns the current time; nil means time.Now.
 	Now func() time.Time
@@ -141,14 +161,18 @@ func New(c Config) (*Verifier, error) {
 	}
 	v := &Verifier{audience: c.Audience, now: now, logger: logger, clients: make(map[string][]credential, len(c.Clients))}
 	sources := make(map[sourceKey]*keySet)
-	for clientID, creds := range c.Clients {
-		seen := make(map[Credential]bool, len(creds))
-		for i, cred := range creds {
+	for clientID, client := range c.Clients {
+		label := client.Label
+		if label == "" {
+			label = fmt.Sprintf("%q", clientID)
+		}
+		seen := make(map[Credential]bool, len(client.Credentials))
+		for i, cred := range client.Credentials {
 			if err := cred.Validate(); err != nil {
-				return nil, fmt.Errorf("federation: client %q: federatedCredentials[%d]: %v", clientID, i, err)
+				return nil, fmt.Errorf("federation: federatedCredentials[%d] of client %s: %v", i, label, err)
 			}
 			if seen[cred] {
-				return nil, fmt.Errorf("federation: client %q: federatedCredentials[%d] is a duplicate", clientID, i)
+				return nil, fmt.Errorf("federation: federatedCredentials[%d] of client %s is a duplicate", i, label)
 			}
 			seen[cred] = true
 			if cred.MaxTokenAge == 0 {
@@ -159,7 +183,7 @@ func New(c Config) (*Verifier, error) {
 			if !ok {
 				var err error
 				if keys, err = newKeySet(cred, now); err != nil {
-					return nil, fmt.Errorf("federation: client %q: federatedCredentials[%d]: %v", clientID, i, err)
+					return nil, fmt.Errorf("federation: federatedCredentials[%d] of client %s: %v", i, label, err)
 				}
 				sources[key] = keys
 			}
@@ -171,20 +195,29 @@ func New(c Config) (*Verifier, error) {
 
 func newKeySet(c Credential, now func() time.Time) (*keySet, error) {
 	if c.JWKSFile != "" {
-		s := &keySet{name: c.JWKSFile, fetch: fileKeys(c.JWKSFile), now: now}
-		if _, _, err := s.get(context.Background(), false); err != nil {
+		// Read the file now, so that a mistake fails at startup.
+		keys, err := fileKeys(c.JWKSFile)(context.Background())
+		if err != nil {
 			return nil, err
 		}
-		return s, nil
+		if len(keys) == 0 {
+			return nil, fmt.Errorf("%s holds no RS256 or ES256 public signing key", c.JWKSFile)
+		}
+		return &keySet{
+			name:  c.JWKSFile,
+			fetch: fileKeys(c.JWKSFile),
+			now:   now,
+			snap:  &snapshot{keys: keys, fetchedAt: now(), generation: 1},
+		}, nil
 	}
 	client, err := newHTTPClient(c.CAFile)
 	if err != nil {
 		return nil, fmt.Errorf("caFile: %v", err)
 	}
 	if c.JWKSURL != "" {
-		return &keySet{name: c.JWKSURL, fetch: urlKeys(client, c.JWKSURL), now: now}, nil
+		return &keySet{name: redactURL(c.JWKSURL), fetch: urlKeys(client, c.JWKSURL), now: now}, nil
 	}
-	return &keySet{name: c.Issuer, fetch: discoveredKeys(client, c.Issuer), now: now}, nil
+	return &keySet{name: redactURL(c.Issuer), fetch: discoveredKeys(client, c.Issuer), now: now}, nil
 }
 
 // HasCredentials reports whether a client has federated credentials.
@@ -192,19 +225,55 @@ func (v *Verifier) HasCredentials(clientID string) bool {
 	return len(v.clients[clientID]) > 0
 }
 
-// claims are the claims of a client assertion that are checked.
+// claims are the claims of a client assertion that are checked, read by their
+// exact names: encoding/json would match a struct field case-insensitively,
+// letting a custom claim such as AUD stand for aud.
 type claims struct {
-	Issuer     string          `json:"iss"`
-	Subject    string          `json:"sub"`
-	Audience   json.RawMessage `json:"aud"`
-	Expiry     *json.Number    `json:"exp"`
-	IssuedAt   *json.Number    `json:"iat"`
-	NotBefore  *json.Number    `json:"nbf"`
-	Kubernetes *struct {
-		ServiceAccount *struct {
-			UID string `json:"uid"`
-		} `json:"serviceaccount"`
-	} `json:"kubernetes.io"`
+	issuer, subject   string
+	audience          json.RawMessage
+	exp, iat, nbf     json.RawMessage
+	serviceAccountUID string
+}
+
+func parseClaims(payload []byte) (claims, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return claims{}, errors.New("malformed assertion claims")
+	}
+	var c claims
+	if err := optionalString(raw["iss"], &c.issuer); err != nil {
+		return claims{}, fmt.Errorf("assertion iss: %v", err)
+	}
+	if err := optionalString(raw["sub"], &c.subject); err != nil {
+		return claims{}, fmt.Errorf("assertion sub: %v", err)
+	}
+	c.audience, c.exp, c.iat, c.nbf = raw["aud"], raw["exp"], raw["iat"], raw["nbf"]
+	// kubernetes.io.serviceaccount.uid
+	var k8s, sa map[string]json.RawMessage
+	if r, ok := raw["kubernetes.io"]; ok && json.Unmarshal(r, &k8s) == nil {
+		if r, ok := k8s["serviceaccount"]; ok && json.Unmarshal(r, &sa) == nil {
+			_ = optionalString(sa["uid"], &c.serviceAccountUID)
+		}
+	}
+	return c, nil
+}
+
+func optionalString(raw json.RawMessage, s *string) error {
+	if raw == nil {
+		return nil
+	}
+	if err := json.Unmarshal(raw, s); err != nil {
+		return errors.New("not a string")
+	}
+	return nil
+}
+
+// clip shortens an unverified value quoted in an error.
+func clip(s string) string {
+	if len(s) > maxLoggedClaim {
+		return fmt.Sprintf("%q...", s[:maxLoggedClaim])
+	}
+	return fmt.Sprintf("%q", s)
 }
 
 // VerifyClientAssertion checks that assertion authenticates the client: that
@@ -216,23 +285,26 @@ func (v *Verifier) VerifyClientAssertion(ctx context.Context, clientID, assertio
 	if len(creds) == 0 {
 		return errors.New("the client has no federated credentials")
 	}
+	if len(assertion) > maxAssertionSize {
+		return fmt.Errorf("assertion larger than %d bytes", maxAssertionSize)
+	}
 	jws, err := jose.ParseSignedCompact(assertion, algorithms)
 	if err != nil {
-		return fmt.Errorf("malformed assertion: %v", err)
+		return errors.New("malformed assertion")
 	}
 	if len(jws.Signatures) != 1 {
 		return errors.New("assertion must have one signature")
 	}
 	// The unverified claims only choose the credentials to verify with.
-	var unverified claims
-	if err := json.Unmarshal(jws.UnsafePayloadWithoutVerification(), &unverified); err != nil {
-		return fmt.Errorf("malformed assertion claims: %v", err)
+	unverified, err := parseClaims(jws.UnsafePayloadWithoutVerification())
+	if err != nil {
+		return err
 	}
 
 	var errs []error
 	matched := false
 	for _, cred := range creds {
-		if cred.Issuer != unverified.Issuer || cred.Subject != unverified.Subject {
+		if cred.Issuer != unverified.issuer || cred.Subject != unverified.subject {
 			continue
 		}
 		matched = true
@@ -248,32 +320,30 @@ func (v *Verifier) VerifyClientAssertion(ctx context.Context, clientID, assertio
 		return nil
 	}
 	if !matched {
-		return fmt.Errorf("no federated credential of the client trusts issuer %q and subject %q", unverified.Issuer, unverified.Subject)
+		return fmt.Errorf("no federated credential of the client trusts issuer %s and subject %s", clip(unverified.issuer), clip(unverified.subject))
 	}
 	return errors.Join(errs...)
 }
 
 // checkClaims checks the verified payload against the credential.
 func (v *Verifier) checkClaims(cred Credential, payload []byte) error {
-	var c claims
-	d := json.NewDecoder(bytes.NewReader(payload))
-	d.UseNumber()
-	if err := d.Decode(&c); err != nil {
-		return fmt.Errorf("malformed assertion claims: %v", err)
+	c, err := parseClaims(payload)
+	if err != nil {
+		return err
 	}
-	if c.Issuer != cred.Issuer || c.Subject != cred.Subject {
+	if c.issuer != cred.Issuer || c.subject != cred.Subject {
 		return errors.New("issuer or subject changed between parses")
 	}
-	if err := v.checkAudience(c.Audience); err != nil {
+	if err := v.checkAudience(c.audience); err != nil {
 		return err
 	}
 
 	now := v.now()
-	exp, err := numericDate("exp", c.Expiry)
+	exp, err := numericDate("exp", c.exp)
 	if err != nil {
 		return err
 	}
-	iat, err := numericDate("iat", c.IssuedAt)
+	iat, err := numericDate("iat", c.iat)
 	if err != nil {
 		return err
 	}
@@ -283,11 +353,12 @@ func (v *Verifier) checkClaims(cred Credential, payload []byte) error {
 	if iat.After(now.Add(clockSkew)) {
 		return fmt.Errorf("assertion issued in the future, at %s", iat.UTC().Format(time.RFC3339))
 	}
+	// MaxTokenAge is bounded by Validate, so the sum cannot overflow.
 	if now.Sub(iat) > cred.MaxTokenAge+clockSkew {
 		return fmt.Errorf("assertion issued at %s is older than %s", iat.UTC().Format(time.RFC3339), cred.MaxTokenAge)
 	}
-	if c.NotBefore != nil {
-		nbf, err := numericDate("nbf", c.NotBefore)
+	if c.nbf != nil {
+		nbf, err := numericDate("nbf", c.nbf)
 		if err != nil {
 			return err
 		}
@@ -296,14 +367,8 @@ func (v *Verifier) checkClaims(cred Credential, payload []byte) error {
 		}
 	}
 
-	if cred.ServiceAccountUID != "" {
-		uid := ""
-		if c.Kubernetes != nil && c.Kubernetes.ServiceAccount != nil {
-			uid = c.Kubernetes.ServiceAccount.UID
-		}
-		if uid != cred.ServiceAccountUID {
-			return fmt.Errorf("assertion is for service account UID %q, want %q", uid, cred.ServiceAccountUID)
-		}
+	if cred.ServiceAccountUID != "" && c.serviceAccountUID != cred.ServiceAccountUID {
+		return fmt.Errorf("assertion is for service account UID %s, want %q", clip(c.serviceAccountUID), cred.ServiceAccountUID)
 	}
 	return nil
 }
@@ -312,12 +377,15 @@ func (v *Verifier) checkClaims(cred Credential, payload []byte) error {
 // token that is also meant for another service could have been replayed by
 // it.
 func (v *Verifier) checkAudience(raw json.RawMessage) error {
+	if raw == nil {
+		return errors.New("assertion has no audience")
+	}
 	var one string
 	if err := json.Unmarshal(raw, &one); err == nil {
 		if one == v.audience {
 			return nil
 		}
-		return fmt.Errorf("assertion audience is %q, want %q", one, v.audience)
+		return fmt.Errorf("assertion audience is %s, want %q", clip(one), v.audience)
 	}
 	var many []string
 	if err := json.Unmarshal(raw, &many); err != nil {
@@ -326,16 +394,17 @@ func (v *Verifier) checkAudience(raw json.RawMessage) error {
 	if len(many) == 1 && many[0] == v.audience {
 		return nil
 	}
-	return fmt.Errorf("assertion audiences are %q, want only %q", many, v.audience)
+	return fmt.Errorf("assertion has %d audiences, want only %q", len(many), v.audience)
 }
 
-// numericDate decodes a required NumericDate claim (RFC 7519 §2).
-func numericDate(name string, n *json.Number) (time.Time, error) {
-	if n == nil {
+// numericDate decodes a required NumericDate claim (RFC 7519 §2): a JSON
+// number, not a string.
+func numericDate(name string, raw json.RawMessage) (time.Time, error) {
+	if raw == nil {
 		return time.Time{}, fmt.Errorf("assertion has no %s", name)
 	}
-	f, err := n.Float64()
-	if err != nil || math.IsNaN(f) || f < 0 || f > 1e11 {
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || f < 0 || f > 1e11 {
 		return time.Time{}, fmt.Errorf("assertion has an invalid %s", name)
 	}
 	sec, frac := math.Modf(f)

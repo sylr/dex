@@ -38,8 +38,8 @@ func TestFederatedClientCredentials(t *testing.T) {
 		c.Now = time.Now
 		verifier, err := federation.New(federation.Config{
 			Audience: c.Issuer,
-			Clients: map[string][]federation.Credential{
-				"reporting": {{Issuer: k8sIssuer, Subject: subject, JWKSFile: jwksFile}},
+			Clients: map[string]federation.Client{
+				"reporting": {Credentials: []federation.Credential{{Issuer: k8sIssuer, Subject: subject, JWKSFile: jwksFile}}},
 			},
 		})
 		require.NoError(t, err)

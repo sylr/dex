@@ -267,8 +267,12 @@ staticClients:
 #     # jwksURL: https://k8s.example.com/openid/v1/jwks
 #     # caFile: /etc/dex/k8s-ca.crt
 #     jwksFile: /etc/dex/cluster-a-jwks.json
-#     # How old a token may be; defaults to 1h.
+#     # How old a token may be; defaults to 1h. The kubelet keeps a token
+#     # for 80% of the projection's expirationSeconds: raise it for
+#     # projections longer than an hour.
 #     # maxTokenAge: 1h
+#     # Keys discovered from the issuer must be served on its host; set
+#     # jwksURL for keys served elsewhere. Unknown fields are refused here.
 
 #  - id: example-device-client
 #    redirectURIs:

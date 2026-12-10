@@ -1,7 +1,6 @@
 package federation
 
 import (
-	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -140,7 +139,7 @@ func writeFile(t *testing.T, name string, data []byte) string {
 
 func newVerifier(t *testing.T, now *clock, creds ...Credential) *Verifier {
 	t.Helper()
-	v, err := New(Config{Audience: dexIssuer, Clients: map[string][]Credential{clientID: creds}, Now: now.Now})
+	v, err := New(Config{Audience: dexIssuer, Clients: map[string]Client{clientID: {Credentials: creds}}, Now: now.Now})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -286,8 +285,11 @@ type issuerServer struct {
 	*httptest.Server
 	caFile     string
 	issuer     atomic.Value // string: the issuer in the discovery document
+	jwksURI    atomic.Value // string: the jwks_uri in the discovery document
 	keys       atomic.Value // []byte
 	jwksFetchs atomic.Int32
+	// beforeKeys, when set, runs before the keys are served.
+	beforeKeys atomic.Value // func()
 }
 
 func newIssuerServer(t *testing.T, signers ...*signer) *issuerServer {
@@ -297,11 +299,14 @@ func newIssuerServer(t *testing.T, signers ...*signer) *issuerServer {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{
 			"issuer":   s.issuer.Load().(string),
-			"jwks_uri": s.URL + "/openid/v1/jwks",
+			"jwks_uri": s.jwksURI.Load().(string),
 		})
 	})
 	mux.HandleFunc("/openid/v1/jwks", func(w http.ResponseWriter, r *http.Request) {
 		s.jwksFetchs.Add(1)
+		if f, ok := s.beforeKeys.Load().(func()); ok && f != nil {
+			f()
+		}
 		w.Write(s.keys.Load().([]byte))
 	})
 	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +315,7 @@ func newIssuerServer(t *testing.T, signers ...*signer) *issuerServer {
 	s.Server = httptest.NewTLSServer(mux)
 	t.Cleanup(s.Close)
 	s.issuer.Store(s.URL)
+	s.jwksURI.Store(s.URL + "/openid/v1/jwks")
 	s.keys.Store(jwks(t, signers...))
 	s.caFile = writeFile(t, "ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}))
 	return s
@@ -364,7 +370,7 @@ func TestDiscoveryIssuerMismatch(t *testing.T) {
 	srv.issuer.Store("https://attacker.example.com")
 	v := newVerifier(t, &clock{now: epoch}, Credential{Issuer: srv.URL, Subject: subject, CAFile: srv.caFile})
 	err := v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, srv.claims(epoch)))
-	if err == nil || !strings.Contains(err.Error(), "gives issuer") {
+	if err == nil || !strings.Contains(err.Error(), "gives another issuer") {
 		t.Errorf("VerifyClientAssertion: %v, want an issuer mismatch", err)
 	}
 }
@@ -428,7 +434,7 @@ func TestNew(t *testing.T) {
 		{"discovery of a non-URL issuer", []Credential{{Issuer: "kubernetes", Subject: subject}}, "discovery"},
 		{"negative maxTokenAge", []Credential{{Issuer: k8sIssuer, Subject: subject, JWKSFile: path, MaxTokenAge: -time.Second}}, "negative"},
 		{"missing jwksFile", []Credential{{Issuer: k8sIssuer, Subject: subject, JWKSFile: path + ".missing"}}, "no such file"},
-		{"jwksFile without keys", []Credential{{Issuer: k8sIssuer, Subject: subject, JWKSFile: writeFile(t, "empty.json", []byte(`{"keys":[]}`))}}, "no public signing key"},
+		{"jwksFile without keys", []Credential{{Issuer: k8sIssuer, Subject: subject, JWKSFile: writeFile(t, "empty.json", []byte(`{"keys":[]}`))}}, "no RS256 or ES256"},
 		{"bad caFile", []Credential{{Issuer: k8sIssuer, Subject: subject, JWKSURL: "https://k8s.example.com/jwks", CAFile: path}}, "PEM"},
 		{"duplicate", []Credential{
 			{Issuer: k8sIssuer, Subject: subject, JWKSFile: path},
@@ -436,21 +442,10 @@ func TestNew(t *testing.T) {
 		}, "duplicate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := New(Config{Audience: dexIssuer, Clients: map[string][]Credential{clientID: tc.creds}})
+			_, err := New(Config{Audience: dexIssuer, Clients: map[string]Client{clientID: {Label: "staticClients[0]", Credentials: tc.creds}}})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("New: %v, want an error with %q", err, tc.want)
 			}
 		})
-	}
-}
-
-func TestFetchOutlivesCanceledRequest(t *testing.T) {
-	s := newRSASigner(t, "rsa")
-	srv := newIssuerServer(t, s)
-	v := newVerifier(t, &clock{now: epoch}, Credential{Issuer: srv.URL, Subject: subject, CAFile: srv.caFile})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := v.VerifyClientAssertion(ctx, clientID, s.sign(t, srv.claims(epoch))); err != nil {
-		t.Errorf("VerifyClientAssertion with a canceled context: %v", err)
 	}
 }

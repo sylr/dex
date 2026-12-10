@@ -283,7 +283,8 @@ func newKubeAPI(t *testing.T) *kubeAPI {
 			Cluster string `json:"cluster"`
 			User    string `json:"user"`
 		} `json:"context"`
-	}) bool {
+	},
+	) bool {
 		return c.Name == config.CurrentContext
 	})
 	require.NotEqual(t, -1, ctxIndex, "current-context %q not in the kubeconfig", config.CurrentContext)

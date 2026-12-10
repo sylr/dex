@@ -1294,7 +1294,7 @@ func oidcTestMux(tok map[string]interface{}, idTokenDesired bool, userInfoOverri
 
 // TestClientAssertion verifies that a connector configured with
 // clientAssertion authenticates the code exchange and the refresh with the
-// file's current content, and never sends a secret.
+// file's content, and never sends a secret.
 func TestClientAssertion(t *testing.T) {
 	mux, err := oidcTestMux(map[string]interface{}{"sub": "subvalue", "name": "namevalue"}, true)
 	require.NoError(t, err)
@@ -1332,8 +1332,7 @@ func TestClientAssertion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "subvalue", identity.UserID)
 
-	// The kubelet rotates the projected token in place.
-	require.NoError(t, os.WriteFile(assertionPath, []byte("second-jwt"), 0o600))
+	// pkg/clientassertion tests when the file is read again.
 	_, err = conn.Refresh(t.Context(), connector.Scopes{OfflineAccess: true}, connector.Identity{
 		ConnectorData: []byte(`{"RefreshToken":"asdf"}`),
 	})
@@ -1342,7 +1341,7 @@ func TestClientAssertion(t *testing.T) {
 	require.Len(t, tokenRequests, 2)
 	for i, want := range []struct{ grantType, assertion string }{
 		{"authorization_code", "first-jwt"},
-		{"refresh_token", "second-jwt"},
+		{"refresh_token", "first-jwt"},
 	} {
 		got := tokenRequests[i]
 		require.Equal(t, want.grantType, got.form.Get("grant_type"))

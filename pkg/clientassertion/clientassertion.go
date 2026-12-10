@@ -37,6 +37,13 @@ func ReadFile(path string) (string, error) {
 // from path to every form POST to tokenURL, removing any client_secret. Other
 // requests pass through unchanged.
 //
+// The file is not read for every request. When it holds a JWT, it is read
+// again once the token has lived 80% of its lifetime, when the kubelet replaces
+// a projected service account token, and at least every 10 minutes; otherwise
+// every minute. It is also read again after the token endpoint answers 400 or
+// 401, and never more often than every 10 seconds. An expired token is not sent.
+// Keep the returned client: the cache lives in it.
+//
 // The assertion is a bearer credential, so tokenURL must use https; plain http
 // is only accepted for a loopback host, for local development. The returned
 // client does not follow redirects: a 307 or 308 would send the form body, and
@@ -80,7 +87,7 @@ func NewHTTPClient(base *http.Client, tokenURL, path string) (*http.Client, erro
 		timeout = base.Timeout
 	}
 	return &http.Client{
-		Transport: &transport{base: rt, tokenURL: u, path: path},
+		Transport: &transport{base: rt, tokenURL: u, source: newSource(path)},
 		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -91,7 +98,7 @@ func NewHTTPClient(base *http.Client, tokenURL, path string) (*http.Client, erro
 type transport struct {
 	base     http.RoundTripper
 	tokenURL *url.URL
-	path     string
+	source   *source
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -110,7 +117,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	assertion, err := ReadFile(t.path)
+	assertion, err := t.source.Assertion()
 	if err != nil {
 		return nil, fmt.Errorf("client assertion: %w", err)
 	}
@@ -136,6 +143,13 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(out)
 	if err != nil {
 		return nil, err
+	}
+	// A refused request may mean the assertion was replaced early, for
+	// example after the service account was recreated: read the file again.
+	// The file is never read more often than minRereadInterval, so a client
+	// the provider refuses for another reason does not read it every time.
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+		t.source.invalidate()
 	}
 	return redact(resp, assertion)
 }

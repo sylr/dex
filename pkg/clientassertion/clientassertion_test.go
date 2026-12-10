@@ -180,6 +180,7 @@ func TestExchangeAndRefreshSendAssertion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clock := setClock(client)
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
 
 	tok, err := cfg.Exchange(ctx, "code", oauth2.VerifierOption("verifier"))
@@ -187,10 +188,12 @@ func TestExchangeAndRefreshSendAssertion(t *testing.T) {
 		t.Fatalf("Exchange: %v", err)
 	}
 
-	// The platform rotates the file: the next request must send the new token.
+	// The platform rotates the file, and the cached assertion, which is not
+	// a JWT, is due again after a minute.
 	if err := os.WriteFile(path, []byte("second"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clock.advance(unknownLifetimeCacheTime)
 	tok.Expiry = time.Now().Add(-time.Hour)
 	if _, err := cfg.TokenSource(ctx, tok).Token(); err != nil {
 		t.Fatalf("refresh: %v", err)

@@ -127,7 +127,12 @@ func (c *Config) Open(id string, logger *slog.Logger) (connector.Connector, erro
 		return nil, fmt.Errorf("invalid groupNameFormat: %s", m.groupNameFormat)
 	}
 
-	return &m, nil
+	conn := &m
+	// Build the assertion client now, so that a bad token URL fails at startup.
+	if _, err := conn.tokenContext(context.Background(), conn.oauth2Config(connector.Scopes{})); err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 type connectorData struct {
@@ -148,6 +153,9 @@ type microsoftConnector struct {
 	clientID               string
 	clientSecret           string
 	clientAssertion        string
+	tokenClientOnce        sync.Once
+	tokenClient            *http.Client // token endpoint client with the assertion
+	tokenClientErr         error
 	tenant                 string
 	onlySecurityGroups     bool
 	groupNameFormat        GroupNameFormat
@@ -222,16 +230,20 @@ func (c *microsoftConnector) LoginURL(scopes connector.Scopes, callbackURL, stat
 }
 
 // tokenContext returns the context for requests to the token endpoint. With a
-// client assertion, its HTTP client adds the assertion to those requests.
+// client assertion, its HTTP client adds the assertion to those requests. The
+// client is built once and kept, because it caches the assertion; the token URL
+// does not depend on the scopes.
 func (c *microsoftConnector) tokenContext(ctx context.Context, config *oauth2.Config) (context.Context, error) {
 	if c.clientAssertion == "" {
 		return ctx, nil
 	}
-	client, err := clientassertion.NewHTTPClient(nil, config.Endpoint.TokenURL, c.clientAssertion)
-	if err != nil {
-		return nil, fmt.Errorf("microsoft: %v", err)
+	c.tokenClientOnce.Do(func() {
+		c.tokenClient, c.tokenClientErr = clientassertion.NewHTTPClient(nil, config.Endpoint.TokenURL, c.clientAssertion)
+	})
+	if c.tokenClientErr != nil {
+		return nil, fmt.Errorf("microsoft: %v", c.tokenClientErr)
 	}
-	return context.WithValue(ctx, oauth2.HTTPClient, client), nil
+	return context.WithValue(ctx, oauth2.HTTPClient, c.tokenClient), nil
 }
 
 func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte, r *http.Request) (identity connector.Identity, err error) {

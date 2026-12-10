@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/oauth2adapt"
 	"cloud.google.com/go/compute/metadata"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/exp/slices"
@@ -28,6 +32,7 @@ import (
 const (
 	issuerURL                  = "https://accounts.google.com"
 	wildcardDomainToAdminEmail = "*"
+	defaultUniverseDomain      = "googleapis.com"
 )
 
 // Config holds configuration options for Google logins.
@@ -61,6 +66,13 @@ type Config struct {
 
 	// If this field is true, fetch direct group membership and transitive group membership
 	FetchTransitiveGroupMembership bool `json:"fetchTransitiveGroupMembership"`
+
+	// Optional list of additional Workspace domains to look groups up in when the admin
+	// email for a member's domain is empty. Without an admin to impersonate, the Directory
+	// API only returns groups of the domain named in the request, so by default only groups
+	// of the member's own domain are found. Each listed domain costs one more Directory API
+	// call per member lookup, transitive lookups included. Ignored with domain-wide delegation.
+	GroupDomains []string `json:"groupDomains"`
 
 	// Optional value for the prompt parameter, defaults to consent when offline_access
 	// scope is requested
@@ -114,6 +126,13 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		}
 	}
 
+	for _, domain := range c.GroupDomains {
+		if strings.TrimSpace(domain) == "" {
+			cancel()
+			return nil, errors.New("groupDomains must not contain an empty domain")
+		}
+	}
+
 	promptType := "consent"
 	if c.PromptType != nil {
 		promptType = *c.PromptType
@@ -135,6 +154,7 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		logger:                         logger,
 		cancel:                         cancel,
 		hostedDomains:                  c.HostedDomains,
+		groupDomains:                   c.GroupDomains,
 		groups:                         c.Groups,
 		serviceAccountFilePath:         c.ServiceAccountFilePath,
 		domainToAdminEmail:             c.DomainToAdminEmail,
@@ -162,6 +182,7 @@ type googleConnector struct {
 	fetchTransitiveGroupMembership bool
 	adminSrv                       map[string]*admin.Service
 	promptType                     string
+	groupDomains                   []string
 }
 
 func (c *googleConnector) Close() error {
@@ -298,60 +319,123 @@ func (c *googleConnector) createIdentity(ctx context.Context, identity connector
 	return identity, nil
 }
 
+// groupLookup is the Directory API client and the domains a group lookup queries.
+type groupLookup struct {
+	adminSrv *admin.Service
+	// domains to filter on, one query each; none leaves the domain out of a single query.
+	domains []string
+}
+
 // getGroups creates a connection to the admin directory service and lists
 // all groups the user is a member of
 func (c *googleConnector) getGroups(email string, fetchTransitiveGroupMembership bool, checkedGroups map[string]struct{}) ([]string, error) {
-	var userGroups []string
-	var err error
-	groupsList := &admin.Groups{}
-	domain := c.extractDomainFromEmail(email)
-	adminSrv, adminEmail, err := c.findAdminService(domain)
-	if err != nil {
-		return nil, err
+	// An empty userKey would not filter on a member: the Directory API could list every
+	// group of the domain, which must never be granted to the user.
+	if email == "" {
+		return nil, errors.New("google: unable to look up groups: the user has no email")
 	}
+	return c.collectGroups(email, fetchTransitiveGroupMembership, checkedGroups, nil)
+}
 
-	for {
-		call := adminSrv.Groups.List().UserKey(email).PageToken(groupsList.NextPageToken)
+// collectGroups lists the groups email is a member of. inherited, when set, is the lookup
+// of the member a transitive lookup started from.
+func (c *googleConnector) collectGroups(email string, fetchTransitiveGroupMembership bool, checkedGroups map[string]struct{}, inherited *groupLookup) ([]string, error) {
+	var userGroups []string
+
+	lookup := inherited
+	if lookup == nil {
+		domain := c.extractDomainFromEmail(email)
+		adminSrv, adminEmail, err := c.findAdminService(domain)
+		if err != nil {
+			return nil, err
+		}
+
 		// Without an admin to impersonate, the caller is a service account outside the
 		// Workspace and the Directory API cannot infer the domain: it answers 404
-		// "Domain not found" unless the domain is given explicitly. With domain-wide
-		// delegation the domain is left out so groups of secondary domains stay visible.
-		if adminEmail == "" && domain != wildcardDomainToAdminEmail {
-			call = call.Domain(domain)
-		}
-		groupsList, err = call.Do()
-		if err != nil {
-			return nil, fmt.Errorf("could not list groups: %v", err)
-		}
-
-		for _, group := range groupsList.Groups {
-			if _, exists := checkedGroups[group.Email]; exists {
-				continue
+		// "Domain not found" unless the domain is given explicitly, and then only returns
+		// groups of that domain. Query the member's domain and the configured groupDomains,
+		// and keep that identity and those domains for transitive lookups, so a chain that
+		// crosses domains neither loses the member's domain nor needs a service per domain.
+		// With domain-wide delegation the domain is left out so groups of every domain are
+		// visible in a single query, and each group resolves its own admin as before.
+		lookup = &groupLookup{adminSrv: adminSrv}
+		if adminEmail == "" {
+			lookup.domains = c.lookupDomains(domain)
+			if len(lookup.domains) == 0 {
+				return nil, fmt.Errorf("google: unable to look up the groups of %q: no domain to query", email)
 			}
+		}
+	}
+	var transitiveLookup *groupLookup
+	queryDomains := lookup.domains
+	if len(queryDomains) > 0 {
+		transitiveLookup = lookup
+	} else {
+		queryDomains = []string{""}
+	}
 
-			checkedGroups[group.Email] = struct{}{}
-			// TODO (joelspeed): Make desired group key configurable
-			userGroups = append(userGroups, group.Email)
-
-			if !fetchTransitiveGroupMembership {
-				continue
+	for _, groupDomain := range queryDomains {
+		groupsList := &admin.Groups{}
+		for {
+			call := lookup.adminSrv.Groups.List().UserKey(email).PageToken(groupsList.NextPageToken)
+			if groupDomain != "" {
+				call = call.Domain(groupDomain)
 			}
-
-			// getGroups takes a user's email/alias as well as a group's email/alias
-			transitiveGroups, err := c.getGroups(group.Email, fetchTransitiveGroupMembership, checkedGroups)
+			var err error
+			groupsList, err = call.Do()
 			if err != nil {
-				return nil, fmt.Errorf("could not list transitive groups: %v", err)
+				return nil, fmt.Errorf("could not list groups: %v", err)
 			}
 
-			userGroups = append(userGroups, transitiveGroups...)
-		}
+			for _, group := range groupsList.Groups {
+				// A group without an email can be neither claimed nor looked up: an empty
+				// userKey would not filter on a member.
+				if group.Email == "" {
+					continue
+				}
+				if _, exists := checkedGroups[group.Email]; exists {
+					continue
+				}
 
-		if groupsList.NextPageToken == "" {
-			break
+				checkedGroups[group.Email] = struct{}{}
+				// TODO (joelspeed): Make desired group key configurable
+				userGroups = append(userGroups, group.Email)
+
+				if !fetchTransitiveGroupMembership {
+					continue
+				}
+
+				// collectGroups takes a user's email/alias as well as a group's email/alias
+				transitiveGroups, err := c.collectGroups(group.Email, fetchTransitiveGroupMembership, checkedGroups, transitiveLookup)
+				if err != nil {
+					return nil, fmt.Errorf("could not list transitive groups: %v", err)
+				}
+
+				userGroups = append(userGroups, transitiveGroups...)
+			}
+
+			if groupsList.NextPageToken == "" {
+				break
+			}
 		}
 	}
 
 	return userGroups, nil
+}
+
+// lookupDomains returns the domains to filter group lookups on when there is no admin to
+// impersonate: the member's own domain followed by the configured groupDomains.
+func (c *googleConnector) lookupDomains(memberDomain string) []string {
+	var domains []string
+	if memberDomain != wildcardDomainToAdminEmail && memberDomain != "" {
+		domains = append(domains, memberDomain)
+	}
+	for _, domain := range c.groupDomains {
+		if !slices.Contains(domains, domain) {
+			domains = append(domains, domain)
+		}
+	}
+	return domains
 }
 
 // findAdminService returns the directory service for the domain, falling back to the
@@ -417,7 +501,6 @@ func createDirectoryService(serviceAccountFilePath, email string, logger *slog.L
 	ctx := context.Background()
 
 	var jsonCredentials []byte
-	var defaultCreds *google.Credentials
 	var err error
 
 	params := google.CredentialsParams{
@@ -426,7 +509,7 @@ func createDirectoryService(serviceAccountFilePath, email string, logger *slog.L
 
 	if serviceAccountFilePath == "" {
 		logger.Warn("the application default credential is used since the service account file path is not used")
-		defaultCreds, err = google.FindDefaultCredentialsWithParams(ctx, params)
+		defaultCreds, err := google.FindDefaultCredentialsWithParams(ctx, params)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch application default credentials: %v", err)
 		}
@@ -442,10 +525,18 @@ func createDirectoryService(serviceAccountFilePath, email string, logger *slog.L
 		}
 	}
 
+	credType, err := credentialType(jsonCredentials)
+	if err != nil {
+		return nil, err
+	}
+
 	// For service_account credentials, JWTConfigFromJSON handles Subject (domain-wide delegation)
 	// natively by signing JWTs with the private key.
-	config, jwtErr := google.JWTConfigFromJSON(jsonCredentials, admin.AdminDirectoryGroupReadonlyScope)
-	if jwtErr == nil {
+	if credType == credentials.ServiceAccount {
+		config, err := google.JWTConfigFromJSON(jsonCredentials, admin.AdminDirectoryGroupReadonlyScope)
+		if err != nil {
+			return nil, fmt.Errorf("unable to parse service account credentials: %v", err)
+		}
 		if email != "" {
 			config.Subject = email
 		}
@@ -454,50 +545,225 @@ func createDirectoryService(serviceAccountFilePath, email string, logger *slog.L
 
 	// Without an admin email there is no domain-wide delegation: the credentials call the
 	// Directory API as their own identity, which needs a Workspace admin role (e.g. Groups
-	// Reader) assigned to that identity. The oauth2 library already resolves every credential
-	// type, including the service account impersonation step of workload identity federation,
-	// so no extra impersonation hop (and no Service Account Token Creator grant) is needed.
+	// Reader) assigned to that identity. The credentials loader already performs the service
+	// account impersonation step of workload identity federation, so no extra impersonation
+	// hop (and no Service Account Token Creator grant) is needed.
 	if email == "" {
-		creds := defaultCreds
-		if creds == nil {
-			creds, err = google.CredentialsFromJSONWithTypeAndParams(ctx, jsonCredentials, google.ExternalAccount, params)
-			if err != nil {
-				return nil, fmt.Errorf("unable to parse credentials: %v", err)
-			}
+		creds, err := loadCredentials(jsonCredentials, []string{admin.AdminDirectoryGroupReadonlyScope})
+		if err != nil {
+			return nil, err
 		}
 		logger.Info("no admin email to impersonate, using the credentials' own identity")
-		return admin.NewService(ctx, option.WithTokenSource(creds.TokenSource))
+		opts, err := clientOptions(ctx, creds)
+		if err != nil {
+			return nil, err
+		}
+		return admin.NewService(ctx, opts...)
 	}
 
-	// For other credential types (e.g. external_account), the oauth2 library does not support
-	// Subject (domain-wide delegation). Use impersonate.CredentialsTokenSource which handles
-	// domain-wide delegation by calling the signJwt API on the target service account.
-	var extCred struct {
-		ServiceAccountImpersonationURL string `json:"service_account_impersonation_url"`
-	}
-	if err := json.Unmarshal(jsonCredentials, &extCred); err != nil {
-		return nil, fmt.Errorf("unable to parse credentials: %v", err)
-	}
-
-	targetPrincipal, err := extractServiceAccountEmail(extCred.ServiceAccountImpersonationURL)
+	// For other credential types, the auth libraries do not support Subject (domain-wide
+	// delegation). Use impersonate.CredentialsTokenSource, which signs the delegation JWT by
+	// calling the signJwt API on the target service account.
+	signer, targetPrincipal, delegates, err := delegationCredentials(jsonCredentials, credType)
 	if err != nil {
-		return nil, fmt.Errorf("unable to extract service account from credentials: %v", err)
+		return nil, err
 	}
 
-	logger.Info("using workload identity federation", "targetPrincipal", targetPrincipal)
+	logger.Info("using service account impersonation for domain-wide delegation", "targetPrincipal", targetPrincipal)
 
 	impConfig := impersonate.CredentialsConfig{
 		TargetPrincipal: targetPrincipal,
 		Scopes:          []string{admin.AdminDirectoryGroupReadonlyScope},
+		Delegates:       delegates,
 		Subject:         email,
 	}
 
-	tokenSource, err := impersonate.CredentialsTokenSource(ctx, impConfig, option.WithCredentialsJSON(jsonCredentials))
+	signerOpts, err := clientOptions(ctx, signer)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := impersonate.CredentialsTokenSource(ctx, impConfig, signerOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create impersonated token source: %v", err)
 	}
 
-	return admin.NewService(ctx, option.WithHTTPClient(oauth2.NewClient(ctx, tokenSource)))
+	// The Directory API calls carry the quota project of the credentials file (or of
+	// GOOGLE_CLOUD_QUOTA_PROJECT), not the one of the signer's nested source credentials:
+	// the delegated admin may not be allowed to use the latter.
+	quotaProject, err := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: signer.TokenProvider,
+		JSON:          jsonCredentials,
+	}).QuotaProjectID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to resolve the credentials' quota project: %v", err)
+	}
+	opts := []option.ClientOption{option.WithTokenSource(ts)}
+	if quotaProject != "" {
+		opts = append(opts, option.WithQuotaProject(quotaProject))
+	}
+	return admin.NewService(ctx, opts...)
+}
+
+// credentialType returns the type of a credentials file. An OAuth client file (no type,
+// "web" or "installed" keys) would need an interactive authorization flow: it is rejected
+// here rather than failing on the first group lookup.
+func credentialType(jsonCredentials []byte) (credentials.CredType, error) {
+	var f struct {
+		Type           string `json:"type"`
+		UniverseDomain string `json:"universe_domain"`
+	}
+	if err := json.Unmarshal(jsonCredentials, &f); err != nil {
+		return "", fmt.Errorf("unable to parse credentials: %v", err)
+	}
+	if f.Type == "" {
+		return "", fmt.Errorf("unable to parse credentials: missing credential type, OAuth client files are not supported")
+	}
+	// The Directory API is only served from googleapis.com, and the token sources handed
+	// to the API clients do not carry a universe: tokens of another universe would be
+	// sent to the public endpoint.
+	if f.UniverseDomain != "" && f.UniverseDomain != defaultUniverseDomain {
+		return "", fmt.Errorf("unable to use credentials of universe %q: only %q is supported", f.UniverseDomain, defaultUniverseDomain)
+	}
+	return credentials.CredType(f.Type), nil
+}
+
+// loadCredentials resolves a credentials file of any type with cloud.google.com/go/auth,
+// which, unlike golang.org/x/oauth2, supports X.509 certificate credential sources.
+func loadCredentials(jsonCredentials []byte, scopes []string) (*auth.Credentials, error) {
+	credType, err := credentialType(jsonCredentials)
+	if err != nil {
+		return nil, err
+	}
+	tokenURI, err := userTokenURI(jsonCredentials, credType)
+	if err != nil {
+		return nil, err
+	}
+	opts := &credentials.DetectOptions{Scopes: scopes, TokenURL: tokenURI}
+	creds, err := credentials.NewCredentialsFromJSON(credType, jsonCredentials, opts)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse credentials: %v", err)
+	}
+	return creds, nil
+}
+
+// userTokenURI returns the refresh endpoint of authorized_user credentials, given directly
+// or as the source of impersonated_service_account credentials. The loader takes it from
+// its options, which it only applies to authorized_user credentials, not from the file.
+func userTokenURI(jsonCredentials []byte, credType credentials.CredType) (string, error) {
+	var f struct {
+		Type              string          `json:"type"`
+		TokenURI          string          `json:"token_uri"`
+		SourceCredentials json.RawMessage `json:"source_credentials"`
+	}
+	if err := json.Unmarshal(jsonCredentials, &f); err != nil {
+		return "", fmt.Errorf("unable to parse credentials: %v", err)
+	}
+	switch {
+	case credType == credentials.AuthorizedUser:
+		return f.TokenURI, nil
+	case credType == credentials.ImpersonatedServiceAccount && len(f.SourceCredentials) > 0:
+		sourceType, err := credentialType(f.SourceCredentials)
+		if err != nil {
+			return "", err
+		}
+		return userTokenURI(f.SourceCredentials, sourceType)
+	}
+	return "", nil
+}
+
+// clientOptions passes credentials to a Google API client as an oauth2.TokenSource, along
+// with their quota project. option.WithAuthCredentials is not used: it is ignored, in favor
+// of the ambient application default credentials, when the Google API client is switched
+// back to its legacy auth transport.
+func clientOptions(ctx context.Context, creds *auth.Credentials) ([]option.ClientOption, error) {
+	opts := []option.ClientOption{option.WithTokenSource(oauth2adapt.TokenSourceFromTokenProvider(creds.TokenProvider))}
+	quotaProject, err := creds.QuotaProjectID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to resolve the credentials' quota project: %v", err)
+	}
+	if quotaProject != "" {
+		opts = append(opts, option.WithQuotaProject(quotaProject))
+	}
+	return opts, nil
+}
+
+// delegationCredentials returns the credentials that sign the domain-wide delegation JWT,
+// the service account they sign for and the delegation chain between them.
+//
+// signJwt must be called by the principal the credentials impersonate from, not by the
+// target service account: resolving the credentials as they are would impersonate the target
+// first, and calling signJwt on a service account with its own token needs a grant of that
+// account on itself. The impersonation step is left out so the source principal signs, which
+// needs it to hold Service Account Token Creator on the target service account (or on the
+// first delegate).
+func delegationCredentials(jsonCredentials []byte, credType credentials.CredType) (*auth.Credentials, string, []string, error) {
+	signerScopes := []string{"https://www.googleapis.com/auth/cloud-platform"}
+
+	switch credType {
+	case credentials.ExternalAccount:
+		var extCred map[string]any
+		if err := json.Unmarshal(jsonCredentials, &extCred); err != nil {
+			return nil, "", nil, fmt.Errorf("unable to parse credentials: %v", err)
+		}
+		impersonationURL, _ := extCred["service_account_impersonation_url"].(string)
+		targetPrincipal, err := extractServiceAccountEmail(impersonationURL)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("unable to extract service account from credentials: %v", err)
+		}
+
+		delete(extCred, "service_account_impersonation_url")
+		delete(extCred, "service_account_impersonation")
+		federatedJSON, err := json.Marshal(extCred)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("unable to encode credentials: %v", err)
+		}
+		creds, err := loadCredentials(federatedJSON, signerScopes)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		return creds, targetPrincipal, nil, nil
+
+	case credentials.ImpersonatedServiceAccount:
+		var impCred struct {
+			ServiceAccountImpersonationURL string          `json:"service_account_impersonation_url"`
+			SourceCredentials              json.RawMessage `json:"source_credentials"`
+			Delegates                      []string        `json:"delegates"`
+			QuotaProjectID                 string          `json:"quota_project_id"`
+		}
+		if err := json.Unmarshal(jsonCredentials, &impCred); err != nil {
+			return nil, "", nil, fmt.Errorf("unable to parse credentials: %v", err)
+		}
+		targetPrincipal, err := extractServiceAccountEmail(impCred.ServiceAccountImpersonationURL)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("unable to extract service account from credentials: %v", err)
+		}
+		if len(impCred.SourceCredentials) == 0 {
+			return nil, "", nil, fmt.Errorf("unable to parse credentials: source_credentials is empty")
+		}
+		creds, err := loadCredentials(impCred.SourceCredentials, signerScopes)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		// The quota project of the outer credentials applies to the calls they make.
+		if impCred.QuotaProjectID != "" {
+			// Resolved from the file, GOOGLE_CLOUD_QUOTA_PROJECT still takes precedence.
+			creds = auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: creds.TokenProvider,
+				JSON:          jsonCredentials,
+			})
+		}
+		// The impersonate package formats delegates itself: it expects bare emails.
+		delegates := make([]string, len(impCred.Delegates))
+		for i, delegate := range impCred.Delegates {
+			delegates[i] = strings.TrimPrefix(delegate, "projects/-/serviceAccounts/")
+		}
+		return creds, targetPrincipal, delegates, nil
+
+	case credentials.ServiceAccount, credentials.AuthorizedUser, credentials.GDCHServiceAccount, credentials.ExternalAccountAuthorizedUser:
+		// Service account keys sign the delegation JWT themselves; the other types have no
+		// service account to impersonate.
+	}
+	return nil, "", nil, fmt.Errorf("domain-wide delegation is not supported for %q credentials", credType)
 }
 
 // extractServiceAccountEmail extracts the service account email from a service account impersonation URL.
@@ -507,12 +773,18 @@ func extractServiceAccountEmail(impersonationURL string) (string, error) {
 		return "", fmt.Errorf("service_account_impersonation_url is empty in credentials")
 	}
 
-	parts := strings.Split(impersonationURL, "/")
+	u, err := url.Parse(impersonationURL)
+	if err != nil {
+		return "", fmt.Errorf("unable to parse service_account_impersonation_url: %v", err)
+	}
+
+	parts := strings.Split(u.EscapedPath(), "/")
 	for i, part := range parts {
 		if part == "serviceAccounts" && i+1 < len(parts) {
-			sa := parts[i+1]
-			if idx := strings.Index(sa, ":"); idx != -1 {
-				sa = sa[:idx]
+			sa, _, _ := strings.Cut(parts[i+1], ":")
+			sa, err := url.PathUnescape(sa)
+			if err != nil {
+				return "", fmt.Errorf("unable to decode service account email: %v", err)
 			}
 			return sa, nil
 		}

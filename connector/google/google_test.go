@@ -422,6 +422,11 @@ func TestExtractServiceAccountEmail(t *testing.T) {
 			url:      "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com",
 			expected: "sa@proj.iam.gserviceaccount.com",
 		},
+		{
+			name:     "URL-escaped email",
+			url:      "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa%40proj.iam.gserviceaccount.com:generateAccessToken",
+			expected: "sa@proj.iam.gserviceaccount.com",
+		},
 	}
 
 	for _, tc := range cases {
@@ -511,13 +516,26 @@ func mockWorkloadIdentityFederation(impersonations *int) *httptest.Server {
 }
 
 func TestWorkloadIdentityFederationWithoutAdminEmail(t *testing.T) {
-	for _, useDefaultCredentials := range []bool{true, false} {
+	for _, tc := range []struct{ useDefaultCredentials, legacyAuthTransport bool }{
+		{useDefaultCredentials: true},
+		{useDefaultCredentials: false},
+		// The legacy transport ignores option.WithAuthCredentials and would fall back to
+		// the ambient application default credentials.
+		{useDefaultCredentials: false, legacyAuthTransport: true},
+	} {
+		useDefaultCredentials := tc.useDefaultCredentials
 		name := "service account file path"
 		if useDefaultCredentials {
 			name = "application default credentials"
 		}
+		if tc.legacyAuthTransport {
+			name += " with the legacy auth transport"
+		}
 
 		t.Run(name, func(t *testing.T) {
+			if tc.legacyAuthTransport {
+				t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB", "true")
+			}
 			var impersonations int
 			wif := mockWorkloadIdentityFederation(&impersonations)
 			defer wif.Close()
@@ -731,4 +749,367 @@ func TestRefreshUpstreamRejection(t *testing.T) {
 	var retrieveErr *oauth2.RetrieveError
 	require.ErrorAs(t, err, &retrieveErr)
 	require.Equal(t, "invalid_grant", retrieveErr.ErrorCode)
+}
+
+func TestDelegationCredentialsExternalAccount(t *testing.T) {
+	var impersonations int
+	wif := mockWorkloadIdentityFederation(&impersonations)
+	defer wif.Close()
+
+	dir := t.TempDir()
+	subjectTokenFile := dir + "/token"
+	assert.Nil(t, os.WriteFile(subjectTokenFile, []byte("kubernetes-service-account-token"), 0o600))
+
+	credentials, err := json.Marshal(map[string]any{
+		"type":                              "external_account",
+		"audience":                          "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/provider",
+		"subject_token_type":                "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":                         wif.URL + "/sts/token",
+		"service_account_impersonation_url": wif.URL + "/iamcredentials/v1/projects/-/serviceAccounts/dex@example.iam.gserviceaccount.com:generateAccessToken",
+		"credential_source":                 map[string]any{"file": subjectTokenFile},
+	})
+	assert.Nil(t, err)
+
+	creds, targetPrincipal, delegates, err := delegationCredentials(credentials, "external_account")
+	if !assert.Nil(t, err) {
+		return
+	}
+	assert.Equal(t, "dex@example.iam.gserviceaccount.com", targetPrincipal)
+	assert.Empty(t, delegates)
+
+	// The delegation JWT must be signed with the federated principal's token: resolving the
+	// credentials must not impersonate the target service account first.
+	token, err := creds.Token(context.Background())
+	if !assert.Nil(t, err) {
+		return
+	}
+	assert.Equal(t, "federated-token", token.Value)
+	assert.Equal(t, 0, impersonations)
+}
+
+func TestOAuthClientCredentialsRejected(t *testing.T) {
+	ts := testSetup()
+	defer ts.Close()
+
+	dir := t.TempDir()
+	clientFile := dir + "/client.json"
+	client, err := json.Marshal(map[string]any{
+		"web": map[string]any{
+			"client_id":     "id",
+			"client_secret": "secret",
+			"redirect_uris": []string{"http://localhost/callback"},
+			"auth_uri":      "https://accounts.google.com/o/oauth2/auth",
+			"token_uri":     "https://oauth2.googleapis.com/token",
+		},
+	})
+	assert.Nil(t, err)
+	assert.Nil(t, os.WriteFile(clientFile, client, 0o600))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", clientFile)
+
+	_, err = newConnector(&Config{
+		ClientID:           "testClient",
+		ClientSecret:       "testSecret",
+		RedirectURI:        ts.URL + "/callback",
+		Scopes:             []string{"openid", "groups"},
+		DomainToAdminEmail: map[string]string{"*": ""},
+	})
+	assert.ErrorContains(t, err, "missing credential type")
+}
+
+func TestGetGroupsSecondaryDomainsWithoutAdminEmail(t *testing.T) {
+	memberships := map[string]map[string][]*admin.Group{
+		"primary.example": {
+			"alice@primary.example": {{Email: "devs@primary.example"}},
+		},
+		"secondary.example": {
+			"alice@primary.example": {{Email: "operators@secondary.example"}},
+			"devs@primary.example":  {{Email: "all@secondary.example"}},
+		},
+	}
+	// A chain that crosses back: operators@secondary.example is in a primary-domain group.
+	memberships["primary.example"]["operators@secondary.example"] = []*admin.Group{{Email: "parent@primary.example"}}
+	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		groups, ok := memberships[r.URL.Query().Get("domain")]
+		if !ok {
+			http.Error(w, `{"error":{"code":404,"message":"Domain not found."}}`, http.StatusNotFound)
+			return
+		}
+		w.Header().Add("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(admin.Groups{Groups: groups[r.URL.Query().Get("userKey")]})
+	}))
+	defer directory.Close()
+
+	srv, err := admin.NewService(context.Background(), option.WithoutAuthentication(), option.WithEndpoint(directory.URL))
+	if !assert.Nil(t, err) {
+		return
+	}
+	conn := &googleConnector{
+		logger: slog.New(slog.DiscardHandler),
+		// other.example has its own admin: it must not be queried with this identity. There is
+		// no entry for secondary.example: its groups are looked up with the member's service.
+		domainToAdminEmail: map[string]string{"primary.example": "", "other.example": "admin@other.example"},
+		adminSrv:           map[string]*admin.Service{"primary.example": srv, "other.example": srv},
+		groupDomains:       []string{"secondary.example"},
+	}
+
+	groups, err := conn.getGroups("alice@primary.example", true, make(map[string]struct{}))
+	assert.Nil(t, err)
+	assert.ElementsMatch(t, []string{"devs@primary.example", "operators@secondary.example", "all@secondary.example", "parent@primary.example"}, groups)
+
+	// Without groupDomains, only groups of the member's own domain are found.
+	conn.groupDomains = nil
+	groups, err = conn.getGroups("alice@primary.example", true, make(map[string]struct{}))
+	assert.Nil(t, err)
+	assert.ElementsMatch(t, []string{"devs@primary.example"}, groups)
+}
+
+func TestDelegationCredentialsImpersonatedServiceAccount(t *testing.T) {
+	source, err := json.Marshal(map[string]string{
+		"type":          "authorized_user",
+		"client_id":     "id",
+		"client_secret": "secret",
+		"refresh_token": "refresh",
+	})
+	assert.Nil(t, err)
+
+	creds, err := json.Marshal(map[string]any{
+		"type":                              "impersonated_service_account",
+		"service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+		"delegates":                         []string{"projects/-/serviceAccounts/hop@p.iam.gserviceaccount.com"},
+		"source_credentials":                json.RawMessage(source),
+	})
+	assert.Nil(t, err)
+
+	signer, targetPrincipal, delegates, err := delegationCredentials(creds, "impersonated_service_account")
+	if !assert.Nil(t, err) {
+		return
+	}
+	assert.NotNil(t, signer)
+	assert.Equal(t, "target@p.iam.gserviceaccount.com", targetPrincipal)
+	assert.Equal(t, []string{"hop@p.iam.gserviceaccount.com"}, delegates)
+}
+
+func TestDelegationCredentialsUnsupportedType(t *testing.T) {
+	signer, _, _, err := delegationCredentials([]byte(`{"type":"authorized_user"}`), "authorized_user")
+	assert.Nil(t, signer)
+	assert.ErrorContains(t, err, "not supported")
+}
+
+func TestLoadCredentialsNestedAuthorizedUserTokenURI(t *testing.T) {
+	var refreshes int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		refreshes++
+		w.Header().Add("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"access_token": "user-token", "token_type": "Bearer", "expires_in": 3600})
+	})
+	mux.HandleFunc("/iamcredentials/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"accessToken": "service-account-token", "expireTime": "2999-01-01T00:00:00Z"})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	creds, err := json.Marshal(map[string]any{
+		"type":                              "impersonated_service_account",
+		"service_account_impersonation_url": server.URL + "/iamcredentials/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+		"source_credentials": map[string]any{
+			"type":          "authorized_user",
+			"client_id":     "id",
+			"client_secret": "secret",
+			"refresh_token": "refresh",
+			"token_uri":     server.URL + "/token",
+		},
+	})
+	assert.Nil(t, err)
+
+	loaded, err := loadCredentials(creds, []string{admin.AdminDirectoryGroupReadonlyScope})
+	if !assert.Nil(t, err) {
+		return
+	}
+	token, err := loaded.Token(context.Background())
+	if !assert.Nil(t, err) {
+		return
+	}
+	assert.Equal(t, "service-account-token", token.Value)
+	assert.Equal(t, 1, refreshes)
+}
+
+func TestClientOptionsQuotaProject(t *testing.T) {
+	// The environment overrides the quota project of the credentials.
+	t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "")
+
+	for name, tc := range map[string]struct {
+		quotaProject string
+		expected     int
+	}{
+		"with a quota project":    {quotaProject: "billing-project", expected: 2},
+		"without a quota project": {expected: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			creds, err := json.Marshal(map[string]any{
+				"type":             "authorized_user",
+				"client_id":        "id",
+				"client_secret":    "secret",
+				"refresh_token":    "refresh",
+				"quota_project_id": tc.quotaProject,
+			})
+			assert.Nil(t, err)
+			loaded, err := loadCredentials(creds, []string{admin.AdminDirectoryGroupReadonlyScope})
+			if !assert.Nil(t, err) {
+				return
+			}
+			opts, err := clientOptions(context.Background(), loaded)
+			assert.Nil(t, err)
+			assert.Len(t, opts, tc.expected)
+		})
+	}
+}
+
+func TestDelegationCredentialsImpersonatedServiceAccountQuotaProject(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "")
+
+	creds, err := json.Marshal(map[string]any{
+		"type":                              "impersonated_service_account",
+		"service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+		"quota_project_id":                  "billing-project",
+		"source_credentials": map[string]any{
+			"type":          "authorized_user",
+			"client_id":     "id",
+			"client_secret": "secret",
+			"refresh_token": "refresh",
+		},
+	})
+	assert.Nil(t, err)
+
+	signer, _, _, err := delegationCredentials(creds, "impersonated_service_account")
+	if !assert.Nil(t, err) {
+		return
+	}
+	quotaProject, err := signer.QuotaProjectID(context.Background())
+	assert.Nil(t, err)
+	assert.Equal(t, "billing-project", quotaProject)
+}
+
+func TestGetGroupsInvalidEmailWithoutAdminEmail(t *testing.T) {
+	srv, err := admin.NewService(context.Background(), option.WithoutAuthentication(), option.WithEndpoint("http://127.0.0.1:0"))
+	if !assert.Nil(t, err) {
+		return
+	}
+	conn := &googleConnector{
+		logger:             slog.New(slog.DiscardHandler),
+		domainToAdminEmail: map[string]string{"*": ""},
+		adminSrv:           map[string]*admin.Service{"*": srv},
+	}
+
+	_, err = conn.getGroups("not-an-email", false, make(map[string]struct{}))
+	assert.ErrorContains(t, err, "no domain to query")
+}
+
+func TestGetGroupsEmptyEmail(t *testing.T) {
+	var requests int
+	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Add("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(admin.Groups{Groups: []*admin.Group{{Email: "everyone@secondary.example"}}})
+	}))
+	defer directory.Close()
+
+	srv, err := admin.NewService(context.Background(), option.WithoutAuthentication(), option.WithEndpoint(directory.URL))
+	if !assert.Nil(t, err) {
+		return
+	}
+	conn := &googleConnector{
+		logger:             slog.New(slog.DiscardHandler),
+		domainToAdminEmail: map[string]string{"*": ""},
+		adminSrv:           map[string]*admin.Service{"*": srv},
+		groupDomains:       []string{"secondary.example"},
+	}
+
+	groups, err := conn.getGroups("", false, make(map[string]struct{}))
+	assert.ErrorContains(t, err, "no email")
+	assert.Empty(t, groups)
+	assert.Equal(t, 0, requests)
+}
+
+func TestOpenRejectsBlankGroupDomain(t *testing.T) {
+	ts := testSetup()
+	defer ts.Close()
+
+	_, err := newConnector(&Config{
+		ClientID:     "testClient",
+		ClientSecret: "testSecret",
+		RedirectURI:  ts.URL + "/callback",
+		Scopes:       []string{"openid", "groups"},
+		GroupDomains: []string{"secondary.example", " "},
+	})
+	assert.ErrorContains(t, err, "empty domain")
+}
+
+func TestDelegationQuotaProjectEnvironmentPrecedence(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "env-project")
+
+	creds, err := json.Marshal(map[string]any{
+		"type":                              "impersonated_service_account",
+		"service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+		"quota_project_id":                  "billing-project",
+		"source_credentials": map[string]any{
+			"type":          "authorized_user",
+			"client_id":     "id",
+			"client_secret": "secret",
+			"refresh_token": "refresh",
+		},
+	})
+	assert.Nil(t, err)
+
+	signer, _, _, err := delegationCredentials(creds, "impersonated_service_account")
+	if !assert.Nil(t, err) {
+		return
+	}
+	quotaProject, err := signer.QuotaProjectID(context.Background())
+	assert.Nil(t, err)
+	assert.Equal(t, "env-project", quotaProject)
+}
+
+func TestGetGroupsSkipsGroupWithoutEmail(t *testing.T) {
+	var userKeys []string
+	directory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userKey := r.URL.Query().Get("userKey")
+		userKeys = append(userKeys, userKey)
+		var groups []*admin.Group
+		if userKey == "user@dexidp.com" {
+			groups = []*admin.Group{{Email: ""}, {Email: "devs@dexidp.com"}}
+		}
+		w.Header().Add("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(admin.Groups{Groups: groups})
+	}))
+	defer directory.Close()
+
+	srv, err := admin.NewService(context.Background(), option.WithoutAuthentication(), option.WithEndpoint(directory.URL))
+	if !assert.Nil(t, err) {
+		return
+	}
+	conn := &googleConnector{
+		logger:             slog.New(slog.DiscardHandler),
+		domainToAdminEmail: map[string]string{"*": ""},
+		adminSrv:           map[string]*admin.Service{"*": srv},
+	}
+
+	groups, err := conn.getGroups("user@dexidp.com", true, make(map[string]struct{}))
+	assert.Nil(t, err)
+	assert.Equal(t, []string{"devs@dexidp.com"}, groups)
+	assert.NotContains(t, userKeys, "")
+}
+
+func TestCredentialTypeRejectsOtherUniverse(t *testing.T) {
+	_, err := credentialType([]byte(`{"type":"external_account","universe_domain":"example.goog"}`))
+	assert.ErrorContains(t, err, "universe")
+
+	credType, err := credentialType([]byte(`{"type":"external_account","universe_domain":"googleapis.com"}`))
+	assert.Nil(t, err)
+	assert.Equal(t, "external_account", string(credType))
+
+	// Nested source credentials are checked too.
+	_, err = loadCredentials([]byte(`{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"type":"authorized_user","universe_domain":"example.goog"}}`), nil)
+	assert.ErrorContains(t, err, "universe")
 }

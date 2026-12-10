@@ -990,7 +990,9 @@ func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJ
 				return nil, fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %s", desc)
 			}
 			client.Secret = os.Getenv(client.SecretEnv)
-			if client.Secret == "" && !client.Public {
+			// Also for public clients: an operator who set secretEnv expects
+			// the secret to be checked, so an unset variable must not drop it.
+			if client.Secret == "" {
 				return nil, fmt.Errorf("invalid config: SecretEnv %q of client %s is unset or empty", client.SecretEnv, desc)
 			}
 		}

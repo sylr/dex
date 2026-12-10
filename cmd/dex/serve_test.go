@@ -354,7 +354,21 @@ func TestResolveStaticClients(t *testing.T) {
 			clients: []staticClient{
 				client(storage.Client{ID: "a", Name: "A", Public: true, SecretEnv: unsetEnv}),
 			},
-			want: []storage.Client{{ID: "a", Name: "A", Public: true, SecretEnv: unsetEnv}},
+			errContains: `SecretEnv "` + unsetEnv + `" of client staticClients[0] (name "A", id "a") is unset or empty`,
+		},
+		{
+			name: "public client with unset secretEnv and idEnv",
+			clients: []staticClient{
+				client(storage.Client{IDEnv: idEnv, Name: "A", Public: true, SecretEnv: unsetEnv}),
+			},
+			errContains: `SecretEnv "` + unsetEnv + `" of client staticClients[0] (name "A", idEnv "` + idEnv + `") is unset or empty`,
+		},
+		{
+			name: "public client with secretEnv set",
+			clients: []staticClient{
+				client(storage.Client{IDEnv: idEnv, Name: "A", Public: true, SecretEnv: secretEnv}),
+			},
+			want: []storage.Client{{ID: envID, IDEnv: idEnv, Name: "A", Public: true, Secret: envSecret, SecretEnv: secretEnv}},
 		},
 	}
 

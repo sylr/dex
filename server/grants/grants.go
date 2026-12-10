@@ -23,11 +23,12 @@ import (
 // Request is the parsed token-endpoint request. Every field the grants read is
 // parsed once, here, so a grant never reaches into the raw form.
 type Request struct {
-	ClientID     string
-	ClientSecret string
-	Scopes       []string
-	Nonce        string
-	ConnectorID  string
+	// ClientAuth is the client authentication the request carries. Once the
+	// handler has authenticated the client, its Method is how it did.
+	ClientAuth  ClientAuth
+	Scopes      []string
+	Nonce       string
+	ConnectorID string
 
 	// authorization_code
 	Code         string
@@ -58,7 +59,7 @@ type Request struct {
 }
 
 // parseRequest reads the whole token request form once. Client credentials come
-// from the Authorization header when present, otherwise from the form.
+// from the Authorization header or the form, see ClientCredentials.
 func parseRequest(r *http.Request) (*Request, *oauth2.Error) {
 	if err := r.ParseForm(); err != nil {
 		return nil, &oauth2.Error{Type: oauth2.InvalidRequest, Status: http.StatusBadRequest}
@@ -83,7 +84,7 @@ func parseRequest(r *http.Request) (*Request, *oauth2.Error) {
 	}
 
 	var oerr *oauth2.Error
-	if req.ClientID, req.ClientSecret, oerr = ClientCredentials(r, r.PostForm); oerr != nil {
+	if req.ClientAuth, oerr = ClientCredentials(r, r.PostForm); oerr != nil {
 		return nil, oerr
 	}
 
@@ -340,7 +341,7 @@ func (h *Handler) resolveConnector(ctx context.Context, connID string, client st
 // authenticateClient resolves the client from the parsed credentials. On failure
 // it writes the error response and returns ok=false.
 func (h *Handler) authenticateClient(ctx context.Context, w http.ResponseWriter, req *Request) (storage.Client, bool) {
-	client, oerr := AuthenticateClient(ctx, h.Storage, h.Logger, req.ClientID, req.ClientSecret)
+	client, oerr := AuthenticateClient(ctx, h.Storage, h.Logger, req.ClientAuth)
 	if oerr != nil {
 		h.writeError(ctx, w, oerr)
 		return storage.Client{}, false

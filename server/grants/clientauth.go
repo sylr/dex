@@ -11,45 +11,149 @@ import (
 	"github.com/dexidp/dex/storage"
 )
 
-// ClientCredentials returns the client credentials of a request: from the
-// Authorization header when present, otherwise from form, the parsed form the
-// endpoint reads its other parameters from.
-func ClientCredentials(r *http.Request, form url.Values) (id, secret string, oerr *oauth2.Error) {
-	basicID, basicSecret, ok := r.BasicAuth()
-	if !ok {
-		return form.Get("client_id"), form.Get("client_secret"), nil
-	}
+// ClientAuthMethod is how a request authenticates its client. The secret and
+// none methods are named as in token_endpoint_auth_methods_supported.
+type ClientAuthMethod string
 
-	var err error
-	if id, err = url.QueryUnescape(basicID); err != nil {
-		return "", "", &oauth2.Error{Type: oauth2.InvalidRequest, Description: "client_id improperly encoded", Status: http.StatusBadRequest}
-	}
-	if secret, err = url.QueryUnescape(basicSecret); err != nil {
-		return "", "", &oauth2.Error{Type: oauth2.InvalidRequest, Description: "client_secret improperly encoded", Status: http.StatusBadRequest}
-	}
-	return id, secret, nil
+const (
+	// ClientAuthNone sends a client_id and no credential: only a public client
+	// without a secret authenticates this way.
+	ClientAuthNone ClientAuthMethod = "none"
+	// ClientAuthSecretBasic sends the secret in the Authorization header.
+	ClientAuthSecretBasic ClientAuthMethod = "client_secret_basic"
+	// ClientAuthSecretPost sends the secret in the form.
+	ClientAuthSecretPost ClientAuthMethod = "client_secret_post"
+	// ClientAuthJWTAssertion sends a JWT as client_assertion (RFC 7521 §4.2).
+	ClientAuthJWTAssertion ClientAuthMethod = "jwt_assertion"
+)
+
+// clientCredentialParams are the form parameters that carry client credentials.
+// Each may appear at most once (RFC 6749 §3.2).
+var clientCredentialParams = []string{"client_id", "client_secret", "client_assertion", "client_assertion_type"}
+
+// ClientAuth is the client authentication a request carries.
+type ClientAuth struct {
+	ID        string
+	Method    ClientAuthMethod
+	Secret    string // client_secret_basic and client_secret_post
+	Assertion string // jwt_assertion
 }
 
-// AuthenticateClient looks the client up and checks its secret in constant time.
-// A client with an empty secret authenticates without one.
-func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Logger, id, secret string) (storage.Client, *oauth2.Error) {
-	client, err := s.GetClient(ctx, id)
+// SecretAuth returns the authentication of a client that presented secret, or
+// no credential when secret is empty. It is for credentials dex stored itself,
+// such as those of a device request.
+func SecretAuth(id, secret string) ClientAuth {
+	if secret == "" {
+		return ClientAuth{ID: id, Method: ClientAuthNone}
+	}
+	return ClientAuth{ID: id, Method: ClientAuthSecretPost, Secret: secret}
+}
+
+// ClientCredentials returns the client authentication of a request, read from
+// the Authorization header and from form, the parsed request body the endpoint
+// reads its other parameters from. It refuses a request that uses more than one
+// method (RFC 6749 §2.3), repeats a credential parameter, or sends an incomplete
+// assertion.
+func ClientCredentials(r *http.Request, form url.Values) (ClientAuth, *oauth2.Error) {
+	for _, name := range clientCredentialParams {
+		if len(form[name]) > 1 {
+			return ClientAuth{}, invalidRequest("Parameter " + name + " is repeated.")
+		}
+	}
+
+	// A parameter sent without a value counts as omitted (RFC 6749 §3.1).
+	formID := form.Get("client_id")
+	formSecret := form.Get("client_secret")
+	assertion := form.Get("client_assertion")
+	assertionType := form.Get("client_assertion_type")
+	hasAssertion := assertion != "" || assertionType != ""
+
+	basicID, basicSecret, hasBasic := r.BasicAuth()
+	if hasBasic {
+		if formSecret != "" || hasAssertion {
+			return ClientAuth{}, invalidRequest("Only one client authentication method may be used.")
+		}
+		id, err := url.QueryUnescape(basicID)
+		if err != nil {
+			return ClientAuth{}, invalidRequest("client_id improperly encoded")
+		}
+		secret, err := url.QueryUnescape(basicSecret)
+		if err != nil {
+			return ClientAuth{}, invalidRequest("client_secret improperly encoded")
+		}
+		if formID != "" && formID != id {
+			return ClientAuth{}, invalidRequest("client_id does not match the Authorization header.")
+		}
+		return ClientAuth{ID: id, Method: ClientAuthSecretBasic, Secret: secret}, nil
+	}
+
+	if hasAssertion {
+		if formSecret != "" {
+			return ClientAuth{}, invalidRequest("Only one client authentication method may be used.")
+		}
+		if assertion == "" || assertionType == "" {
+			return ClientAuth{}, invalidRequest("client_assertion and client_assertion_type must be sent together.")
+		}
+		if assertionType != clientAssertionTypeJWTBearer {
+			return ClientAuth{}, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Unsupported client_assertion_type.", Status: http.StatusUnauthorized}
+		}
+		// RFC 7521 makes client_id optional here, but dex needs it to find
+		// which credentials the assertion is checked against.
+		if formID == "" {
+			return ClientAuth{}, invalidRequest("client_id is required with client_assertion.")
+		}
+		return ClientAuth{ID: formID, Method: ClientAuthJWTAssertion, Assertion: assertion}, nil
+	}
+
+	if formSecret != "" {
+		return ClientAuth{ID: formID, Method: ClientAuthSecretPost, Secret: formSecret}, nil
+	}
+	return ClientAuth{ID: formID, Method: ClientAuthNone}, nil
+}
+
+const clientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+func invalidRequest(description string) *oauth2.Error {
+	return &oauth2.Error{Type: oauth2.InvalidRequest, Description: description, Status: http.StatusBadRequest}
+}
+
+// AuthenticateClient looks the client up and checks the credential auth carries:
+//   - none: only a public client without a secret;
+//   - a secret: the client's secret, which must not be empty, compared in
+//     constant time;
+//   - an assertion: no client accepts one yet.
+func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Logger, auth ClientAuth) (storage.Client, *oauth2.Error) {
+	invalidClient := &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized}
+
+	if auth.ID == "" {
+		logger.InfoContext(ctx, "missing client_id", "auth_method", auth.Method)
+		return storage.Client{}, invalidClient
+	}
+	client, err := s.GetClient(ctx, auth.ID)
 	if err != nil {
 		if err != storage.ErrNotFound {
 			logger.ErrorContext(ctx, "failed to get client", "err", err)
 			return storage.Client{}, &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
 		}
-		return storage.Client{}, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized}
+		logger.InfoContext(ctx, "unknown client", "client_id", auth.ID, "auth_method", auth.Method)
+		return storage.Client{}, invalidClient
 	}
 
-	if subtle.ConstantTimeCompare([]byte(client.Secret), []byte(secret)) != 1 {
-		if secret == "" {
-			logger.InfoContext(ctx, "missing client_secret", "client_id", client.ID)
-		} else {
-			logger.InfoContext(ctx, "invalid client_secret", "client_id", client.ID)
+	switch auth.Method {
+	case ClientAuthNone:
+		if client.Public && client.Secret == "" {
+			return client, nil
 		}
-		return storage.Client{}, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized}
+		logger.InfoContext(ctx, "missing client credentials", "client_id", client.ID)
+	case ClientAuthSecretBasic, ClientAuthSecretPost:
+		if client.Secret != "" && subtle.ConstantTimeCompare([]byte(client.Secret), []byte(auth.Secret)) == 1 {
+			return client, nil
+		}
+		logger.InfoContext(ctx, "invalid client_secret", "client_id", client.ID, "auth_method", auth.Method)
+	case ClientAuthJWTAssertion:
+		logger.InfoContext(ctx, "client assertions are not supported", "client_id", client.ID)
+	default:
+		logger.InfoContext(ctx, "unknown client authentication method", "client_id", client.ID, "auth_method", auth.Method)
 	}
-
-	return client, nil
+	return storage.Client{}, invalidClient
 }

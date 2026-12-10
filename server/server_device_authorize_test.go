@@ -274,7 +274,8 @@ func TestDeviceCodeClientAuthentication(t *testing.T) {
 		{"unknown client", url.Values{"client_id": {"nope"}}, "", "", http.StatusUnauthorized, ""},
 		{"wrong secret in form", url.Values{"client_id": {"conf"}, "client_secret": {"wrong"}}, "", "", http.StatusUnauthorized, ""},
 		{"wrong secret in basic auth", url.Values{}, "conf", "wrong", http.StatusUnauthorized, ""},
-		{"basic auth wins over form", url.Values{"client_id": {"conf"}, "client_secret": {"s3cret"}}, "conf", "wrong", http.StatusUnauthorized, ""},
+		{"basic auth and form secret", url.Values{"client_id": {"conf"}, "client_secret": {"s3cret"}}, "conf", "s3cret", http.StatusBadRequest, ""},
+		{"client assertion", url.Values{"client_id": {"conf"}, "client_assertion": {"jwt"}, "client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}}, "", "", http.StatusUnauthorized, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,5 +317,30 @@ func TestDeviceCodeClientAuthentication(t *testing.T) {
 				t.Errorf("stored client_id %q, want %q", dr.ClientID, tc.expectedID)
 			}
 		})
+	}
+}
+
+// TestDeviceCodeCredentialsInQuery verifies that /device/code ignores client
+// credentials sent in the query string, which ends up in access logs.
+func TestDeviceCodeCredentialsInQuery(t *testing.T) {
+	httpServer, s := newTestServer(t, nil)
+	defer httpServer.Close()
+
+	if err := s.storage.CreateClient(t.Context(), storage.Client{
+		ID:           "conf",
+		Secret:       "s3cret",
+		RedirectURIs: []string{s.issuerURL.AbsPath("/device/callback")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	query := url.Values{"client_id": {"conf"}, "client_secret": {"s3cret"}}
+	req := httptest.NewRequest(http.MethodPost, s.issuerURL.AbsPath("/device/code")+"?"+query.Encode(), strings.NewReader(""))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusUnauthorized, rr.Code, rr.Body)
 	}
 }

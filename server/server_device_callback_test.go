@@ -292,6 +292,7 @@ func TestDeviceCallback(t *testing.T) {
 			client := storage.Client{
 				ID:           "testclient",
 				Secret:       "",
+				Public:       true,
 				RedirectURIs: []string{oauth2.DeviceCallbackURI},
 			}
 			if err := s.storage.CreateClient(ctx, client); err != nil {

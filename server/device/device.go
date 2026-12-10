@@ -121,10 +121,9 @@ func (h *Handler) handleDeviceExchange(w http.ResponseWriter, r *http.Request) {
 
 // deviceCodeRequest is a parsed /device/code authorization request.
 type deviceCodeRequest struct {
-	clientID     string
-	clientSecret string
-	scopes       []string
-	pkce         storage.PKCE
+	clientAuth grants.ClientAuth
+	scopes     []string
+	pkce       storage.PKCE
 }
 
 // parseDeviceCodeRequest parses and validates the /device/code form.
@@ -152,15 +151,25 @@ func (h *Handler) parseDeviceCodeRequest(r *http.Request) (deviceCodeRequest, *d
 		scopes = []string{"openid"}
 	}
 
-	clientID, clientSecret, oerr := grants.ClientCredentials(r, r.Form)
+	// Credentials are read from the body only: a query string ends up in logs.
+	clientAuth, oerr := grants.ClientCredentials(r, r.PostForm)
 	if oerr != nil {
 		return deviceCodeRequest{}, oauth2FlowError(oerr)
 	}
+	// The callback authenticates the client again with what this request
+	// stored, and the device's polls are not authenticated at all: a
+	// short-lived assertion would bind nothing past this request.
+	if clientAuth.Method == grants.ClientAuthJWTAssertion {
+		return deviceCodeRequest{}, &deviceFlowError{
+			status:  http.StatusUnauthorized,
+			code:    oauth2.InvalidClient,
+			message: "client_assertion is not supported by the device flow.",
+		}
+	}
 
 	return deviceCodeRequest{
-		clientID:     clientID,
-		clientSecret: clientSecret,
-		scopes:       scopes,
+		clientAuth: clientAuth,
+		scopes:     scopes,
 		pkce: storage.PKCE{
 			CodeChallenge:       r.Form.Get("code_challenge"),
 			CodeChallengeMethod: method,
@@ -171,7 +180,7 @@ func (h *Handler) parseDeviceCodeRequest(r *http.Request) (deviceCodeRequest, *d
 // createDeviceAuthorization mints and stores the device and user codes and builds
 // the authorization response the device polls against.
 func (h *Handler) createDeviceAuthorization(ctx context.Context, req deviceCodeRequest) (*DeviceCodeResponse, *deviceFlowError) {
-	h.Logger.InfoContext(ctx, "received device request", "client_id", req.clientID, "scoped", req.scopes)
+	h.Logger.InfoContext(ctx, "received device request", "client_id", req.clientAuth.ID, "scoped", req.scopes)
 
 	deviceCode := storage.NewDeviceCode()
 	userCode := storage.NewUserCode()
@@ -180,8 +189,8 @@ func (h *Handler) createDeviceAuthorization(ctx context.Context, req deviceCodeR
 	if err := h.Storage.CreateDeviceRequest(ctx, storage.DeviceRequest{
 		UserCode:     userCode,
 		DeviceCode:   deviceCode,
-		ClientID:     req.clientID,
-		ClientSecret: req.clientSecret,
+		ClientID:     req.clientAuth.ID,
+		ClientSecret: req.clientAuth.Secret,
 		Scopes:       req.scopes,
 		Expiry:       expireTime,
 	}); err != nil {
@@ -234,7 +243,7 @@ func (h *Handler) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Issue a code only to a client that can complete the flow.
-	if _, oerr := grants.AuthenticateClient(r.Context(), h.Storage, h.Logger, req.clientID, req.clientSecret); oerr != nil {
+	if _, oerr := grants.AuthenticateClient(r.Context(), h.Storage, h.Logger, req.clientAuth); oerr != nil {
 		h.writeFlowError(r, w, oauth2FlowError(oerr))
 		return
 	}
@@ -404,7 +413,7 @@ func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Req
 		return "", &deviceFlowError{status: http.StatusBadRequest, message: "Invalid or expired auth code."}
 	}
 
-	client, oerr := grants.AuthenticateClient(ctx, h.Storage, h.Logger, deviceReq.ClientID, deviceReq.ClientSecret)
+	client, oerr := grants.AuthenticateClient(ctx, h.Storage, h.Logger, grants.SecretAuth(deviceReq.ClientID, deviceReq.ClientSecret))
 	if oerr != nil {
 		return "", oauth2FlowError(oerr)
 	}

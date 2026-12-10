@@ -1,0 +1,207 @@
+package grants
+
+import (
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/dexidp/dex/server/oauth2"
+	"github.com/dexidp/dex/storage"
+	"github.com/dexidp/dex/storage/memory"
+)
+
+const jwtBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+func TestClientCredentials(t *testing.T) {
+	type basic struct{ id, secret string }
+	tests := []struct {
+		name      string
+		form      string // raw body, so repeated parameters can be expressed
+		basic     *basic
+		want      ClientAuth
+		wantError string
+	}{
+		{
+			name: "no credential",
+			form: "client_id=app",
+			want: ClientAuth{ID: "app", Method: ClientAuthNone},
+		},
+		{
+			name: "empty secret counts as omitted",
+			form: "client_id=app&client_secret=",
+			want: ClientAuth{ID: "app", Method: ClientAuthNone},
+		},
+		{
+			name: "secret in form",
+			form: "client_id=app&client_secret=s3cret",
+			want: ClientAuth{ID: "app", Method: ClientAuthSecretPost, Secret: "s3cret"},
+		},
+		{
+			name:  "secret in header",
+			basic: &basic{"app", "s3cret"},
+			want:  ClientAuth{ID: "app", Method: ClientAuthSecretBasic, Secret: "s3cret"},
+		},
+		{
+			name:  "header values are form-encoded",
+			basic: &basic{url.QueryEscape("app:1"), url.QueryEscape("s3/cret")},
+			want:  ClientAuth{ID: "app:1", Method: ClientAuthSecretBasic, Secret: "s3/cret"},
+		},
+		{
+			name:  "header with the same client_id in form",
+			form:  "client_id=app",
+			basic: &basic{"app", "s3cret"},
+			want:  ClientAuth{ID: "app", Method: ClientAuthSecretBasic, Secret: "s3cret"},
+		},
+		{
+			name:  "header with an empty client_secret in form",
+			form:  "client_secret=",
+			basic: &basic{"app", "s3cret"},
+			want:  ClientAuth{ID: "app", Method: ClientAuthSecretBasic, Secret: "s3cret"},
+		},
+		{
+			name: "assertion",
+			form: "client_id=app&client_assertion=jwt&client_assertion_type=" + url.QueryEscape(jwtBearer),
+			want: ClientAuth{ID: "app", Method: ClientAuthJWTAssertion, Assertion: "jwt"},
+		},
+		{
+			name:      "header with a different client_id in form",
+			form:      "client_id=other",
+			basic:     &basic{"app", "s3cret"},
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "header and secret in form",
+			form:      "client_secret=s3cret",
+			basic:     &basic{"app", "s3cret"},
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "header and assertion",
+			form:      "client_assertion=jwt&client_assertion_type=" + url.QueryEscape(jwtBearer),
+			basic:     &basic{"app", "s3cret"},
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "secret and assertion",
+			form:      "client_id=app&client_secret=s3cret&client_assertion=jwt&client_assertion_type=" + url.QueryEscape(jwtBearer),
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "assertion without type",
+			form:      "client_id=app&client_assertion=jwt",
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "assertion type without assertion",
+			form:      "client_id=app&client_assertion_type=" + url.QueryEscape(jwtBearer),
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "assertion without client_id",
+			form:      "client_assertion=jwt&client_assertion_type=" + url.QueryEscape(jwtBearer),
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "unsupported assertion type",
+			form:      "client_id=app&client_assertion=jwt&client_assertion_type=urn:example:other",
+			wantError: oauth2.InvalidClient,
+		},
+		{
+			name:      "repeated client_id",
+			form:      "client_id=app&client_id=other",
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "repeated client_secret",
+			form:      "client_id=app&client_secret=a&client_secret=b",
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "repeated client_assertion",
+			form:      "client_id=app&client_assertion=a&client_assertion=b&client_assertion_type=" + url.QueryEscape(jwtBearer),
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "header id improperly encoded",
+			basic:     &basic{"%zz", "s3cret"},
+			wantError: oauth2.InvalidRequest,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(tc.form))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if tc.basic != nil {
+				r.SetBasicAuth(tc.basic.id, tc.basic.secret)
+			}
+			require.NoError(t, r.ParseForm())
+
+			got, oerr := ClientCredentials(r, r.PostForm)
+			if tc.wantError != "" {
+				require.NotNil(t, oerr)
+				require.Equal(t, tc.wantError, oerr.Type)
+				return
+			}
+			require.Nil(t, oerr)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestAuthenticateClient(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	s := memory.New(logger)
+	for _, c := range []storage.Client{
+		{ID: "confidential", Secret: "s3cret"},
+		// A confidential client that ended up without a secret, e.g. created
+		// before dex refused that configuration. Nothing authenticates it.
+		{ID: "no-secret"},
+		{ID: "public", Public: true},
+		{ID: "public-with-secret", Public: true, Secret: "s3cret"},
+	} {
+		require.NoError(t, s.CreateClient(t.Context(), c))
+	}
+
+	tests := []struct {
+		name string
+		auth ClientAuth
+		ok   bool
+	}{
+		{"confidential with secret_post", ClientAuth{ID: "confidential", Method: ClientAuthSecretPost, Secret: "s3cret"}, true},
+		{"confidential with secret_basic", ClientAuth{ID: "confidential", Method: ClientAuthSecretBasic, Secret: "s3cret"}, true},
+		{"confidential with a wrong secret", ClientAuth{ID: "confidential", Method: ClientAuthSecretPost, Secret: "wrong"}, false},
+		{"confidential without credential", ClientAuth{ID: "confidential", Method: ClientAuthNone}, false},
+		{"confidential with an assertion", ClientAuth{ID: "confidential", Method: ClientAuthJWTAssertion, Assertion: "jwt"}, false},
+		{"no secret without credential", ClientAuth{ID: "no-secret", Method: ClientAuthNone}, false},
+		{"no secret with an empty secret", ClientAuth{ID: "no-secret", Method: ClientAuthSecretPost}, false},
+		{"public without credential", ClientAuth{ID: "public", Method: ClientAuthNone}, true},
+		{"public with a secret", ClientAuth{ID: "public", Method: ClientAuthSecretPost, Secret: "anything"}, false},
+		{"public with its secret", ClientAuth{ID: "public-with-secret", Method: ClientAuthSecretPost, Secret: "s3cret"}, true},
+		{"public with a secret, without credential", ClientAuth{ID: "public-with-secret", Method: ClientAuthNone}, false},
+		{"unknown client", ClientAuth{ID: "unknown", Method: ClientAuthNone}, false},
+		{"no client_id", ClientAuth{Method: ClientAuthNone}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, oerr := AuthenticateClient(t.Context(), s, logger, tc.auth)
+			if !tc.ok {
+				require.NotNil(t, oerr)
+				require.Equal(t, oauth2.InvalidClient, oerr.Type)
+				require.Equal(t, http.StatusUnauthorized, oerr.Status)
+				return
+			}
+			require.Nil(t, oerr)
+			require.Equal(t, tc.auth.ID, client.ID)
+		})
+	}
+}
+
+func TestSecretAuth(t *testing.T) {
+	require.Equal(t, ClientAuth{ID: "app", Method: ClientAuthNone}, SecretAuth("app", ""))
+	require.Equal(t, ClientAuth{ID: "app", Method: ClientAuthSecretPost, Secret: "s"}, SecretAuth("app", "s"))
+}

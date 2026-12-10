@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dexidp/dex/server/grants"
 	"github.com/dexidp/dex/server/oauth2"
 	"github.com/dexidp/dex/storage/memory"
 )
@@ -41,8 +42,8 @@ func TestCreateDeviceAuthorizationUsesInjectedClock(t *testing.T) {
 	}
 
 	resp, ferr := h.createDeviceAuthorization(t.Context(), deviceCodeRequest{
-		clientID: "test",
-		scopes:   []string{"openid"},
+		clientAuth: grants.SecretAuth("test", ""),
+		scopes:     []string{"openid"},
 	})
 	require.Nil(t, ferr)
 

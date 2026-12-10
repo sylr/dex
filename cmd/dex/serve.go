@@ -955,42 +955,47 @@ func buildMFAProviders(authenticators []MFAAuthenticator, issuerURL string, logg
 // would accept an unset variable and leave a confidential client with an empty
 // secret, which then authenticates with no secret at all. It records each ID-JAG
 // policy in idJAGPolicies, keyed by the resolved client ID.
+//
+// Errors identify a client by its position, name and either its literal id or
+// its idEnv variable name, never by a value read from the environment.
 func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy) ([]storage.Client, error) {
 	clients := make([]storage.Client, len(staticClients))
-	seen := make(map[string]struct{}, len(staticClients))
+	seen := make(map[string]int, len(staticClients))
 	for i, sc := range staticClients {
 		client := sc.Client
+		desc := describeStaticClient(i, sc.Client)
 		if client.Name == "" {
-			return nil, fmt.Errorf("invalid config: Name field is required for a client")
+			return nil, fmt.Errorf("invalid config: Name field is required for client %s", desc)
 		}
 		if client.ID == "" && client.IDEnv == "" {
-			return nil, fmt.Errorf("invalid config: ID or IDEnv field is required for a client")
+			return nil, fmt.Errorf("invalid config: ID or IDEnv field is required for client %s", desc)
 		}
 		if client.IDEnv != "" {
 			if client.ID != "" {
-				return nil, fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %q", client.ID)
+				return nil, fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %s", desc)
 			}
 			client.ID = os.Getenv(client.IDEnv)
 			if client.ID == "" {
-				return nil, fmt.Errorf("invalid config: IDEnv %q of client %q is unset or empty", client.IDEnv, client.Name)
+				return nil, fmt.Errorf("invalid config: IDEnv of client %s is unset or empty", desc)
 			}
 		}
-		if _, ok := seen[client.ID]; ok {
-			return nil, fmt.Errorf("invalid config: duplicate static client ID %q", client.ID)
+		if j, ok := seen[client.ID]; ok {
+			return nil, fmt.Errorf("invalid config: clients %s and %s have the same ID",
+				describeStaticClient(j, staticClients[j].Client), desc)
 		}
-		seen[client.ID] = struct{}{}
+		seen[client.ID] = i
 
 		if client.SecretEnv != "" {
 			if client.Secret != "" {
-				return nil, fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %q", client.ID)
+				return nil, fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %s", desc)
 			}
 			client.Secret = os.Getenv(client.SecretEnv)
 			if client.Secret == "" && !client.Public {
-				return nil, fmt.Errorf("invalid config: SecretEnv %q of client %q is unset or empty", client.SecretEnv, client.ID)
+				return nil, fmt.Errorf("invalid config: SecretEnv %q of client %s is unset or empty", client.SecretEnv, desc)
 			}
 		}
 		if client.Secret == "" && !client.Public {
-			return nil, fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %q", client.ID)
+			return nil, fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %s", desc)
 		}
 		if sc.IDJAGPolicy != nil {
 			idJAGPolicies[client.ID] = grants.IDJAGPolicy{
@@ -1003,4 +1008,23 @@ func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJ
 		clients[i] = client
 	}
 	return clients, nil
+}
+
+// describeStaticClient identifies a static client from its unresolved config,
+// e.g. `staticClients[2] (name "app", idEnv "APP_ID")`.
+func describeStaticClient(i int, c storage.Client) string {
+	parts := make([]string, 0, 2)
+	if c.Name != "" {
+		parts = append(parts, fmt.Sprintf("name %q", c.Name))
+	}
+	if c.ID != "" {
+		parts = append(parts, fmt.Sprintf("id %q", c.ID))
+	}
+	if c.IDEnv != "" {
+		parts = append(parts, fmt.Sprintf("idEnv %q", c.IDEnv))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("staticClients[%d]", i)
+	}
+	return fmt.Sprintf("staticClients[%d] (%s)", i, strings.Join(parts, ", "))
 }

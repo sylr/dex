@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -227,9 +228,12 @@ func TestResolveStaticClients(t *testing.T) {
 		idEnv     = "DEX_TEST_STATIC_CLIENT_ID"
 		secretEnv = "DEX_TEST_STATIC_CLIENT_SECRET"
 		unsetEnv  = "DEX_TEST_STATIC_CLIENT_UNSET"
+		// Values read from the environment must never appear in errors.
+		envID     = "sentinel-id-from-env"
+		envSecret = "sentinel-secret-from-env"
 	)
-	t.Setenv(idEnv, "env-client")
-	t.Setenv(secretEnv, "env-secret")
+	t.Setenv(idEnv, envID)
+	t.Setenv(secretEnv, envSecret)
 	t.Setenv(unsetEnv, "")
 
 	client := func(c storage.Client) staticClient { return staticClient{Client: c} }
@@ -252,42 +256,64 @@ func TestResolveStaticClients(t *testing.T) {
 			clients: []staticClient{
 				client(storage.Client{IDEnv: idEnv, Name: "A", SecretEnv: secretEnv}),
 			},
-			want: []storage.Client{{ID: "env-client", IDEnv: idEnv, Name: "A", Secret: "env-secret", SecretEnv: secretEnv}},
+			want: []storage.Client{{ID: envID, IDEnv: idEnv, Name: "A", Secret: envSecret, SecretEnv: secretEnv}},
 		},
 		{
 			name: "secretEnv unset",
 			clients: []staticClient{
 				client(storage.Client{ID: "a", Name: "A", SecretEnv: unsetEnv}),
 			},
-			errContains: `SecretEnv "` + unsetEnv + `" of client "a" is unset or empty`,
+			errContains: `SecretEnv "` + unsetEnv + `" of client staticClients[0] (name "A", id "a") is unset or empty`,
+		},
+		{
+			name: "secretEnv unset with idEnv",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", Secret: "s"}),
+				client(storage.Client{IDEnv: idEnv, Name: "B", SecretEnv: unsetEnv}),
+			},
+			errContains: `SecretEnv "` + unsetEnv + `" of client staticClients[1] (name "B", idEnv "` + idEnv + `") is unset or empty`,
 		},
 		{
 			name: "idEnv unset",
 			clients: []staticClient{
 				client(storage.Client{IDEnv: unsetEnv, Name: "A", Secret: "s"}),
 			},
-			errContains: `IDEnv "` + unsetEnv + `" of client "A" is unset or empty`,
+			errContains: `IDEnv of client staticClients[0] (name "A", idEnv "` + unsetEnv + `") is unset or empty`,
+		},
+		{
+			name: "missing name",
+			clients: []staticClient{
+				client(storage.Client{IDEnv: idEnv, Secret: "s"}),
+			},
+			errContains: `Name field is required for client staticClients[0] (idEnv "` + idEnv + `")`,
 		},
 		{
 			name: "no secret",
 			clients: []staticClient{
 				client(storage.Client{ID: "a", Name: "A"}),
 			},
-			errContains: `Secret or SecretEnv field is required for client "a"`,
+			errContains: `Secret or SecretEnv field is required for client staticClients[0] (name "A", id "a")`,
+		},
+		{
+			name: "no secret with idEnv",
+			clients: []staticClient{
+				client(storage.Client{IDEnv: idEnv, Name: "A"}),
+			},
+			errContains: `Secret or SecretEnv field is required for client staticClients[0] (name "A", idEnv "` + idEnv + `")`,
 		},
 		{
 			name: "secret and secretEnv",
 			clients: []staticClient{
-				client(storage.Client{ID: "a", Name: "A", Secret: "s", SecretEnv: secretEnv}),
+				client(storage.Client{IDEnv: idEnv, Name: "A", Secret: "s", SecretEnv: secretEnv}),
 			},
-			errContains: `Secret and SecretEnv fields are exclusive for client "a"`,
+			errContains: `Secret and SecretEnv fields are exclusive for client staticClients[0] (name "A", idEnv "` + idEnv + `")`,
 		},
 		{
 			name: "id and idEnv",
 			clients: []staticClient{
 				client(storage.Client{ID: "a", IDEnv: idEnv, Name: "A", Secret: "s"}),
 			},
-			errContains: `ID and IDEnv fields are exclusive for client "a"`,
+			errContains: `ID and IDEnv fields are exclusive for client staticClients[0] (name "A", id "a", idEnv "` + idEnv + `")`,
 		},
 		{
 			name: "duplicate literal ids",
@@ -295,15 +321,26 @@ func TestResolveStaticClients(t *testing.T) {
 				client(storage.Client{ID: "a", Name: "A", Secret: "s1"}),
 				client(storage.Client{ID: "a", Name: "B", Secret: "s2"}),
 			},
-			errContains: `duplicate static client ID "a"`,
+			errContains: `clients staticClients[0] (name "A", id "a") and staticClients[1] (name "B", id "a") have the same ID`,
 		},
 		{
 			name: "duplicate ids via idEnv",
 			clients: []staticClient{
-				client(storage.Client{ID: "env-client", Name: "A", Secret: "s1"}),
+				client(storage.Client{IDEnv: idEnv, Name: "A", Secret: "s1"}),
+				client(storage.Client{ID: "b", Name: "B", Secret: "s2"}),
+				client(storage.Client{IDEnv: idEnv, Name: "C", Secret: "s3"}),
+			},
+			errContains: `clients staticClients[0] (name "A", idEnv "` + idEnv + `") and staticClients[2] (name "C", idEnv "` + idEnv + `") have the same ID`,
+		},
+		{
+			name: "literal id duplicated via idEnv",
+			clients: []staticClient{
+				client(storage.Client{ID: envID, Name: "A", Secret: "s1"}),
 				client(storage.Client{IDEnv: idEnv, Name: "B", Secret: "s2"}),
 			},
-			errContains: `duplicate static client ID "env-client"`,
+			// The literal id comes from the config file and may be printed;
+			// the entry resolved from idEnv is named by its variable only.
+			errContains: `clients staticClients[0] (name "A", id "` + envID + `") and staticClients[1] (name "B", idEnv "` + idEnv + `") have the same ID`,
 		},
 		{
 			name: "public client without secret",
@@ -327,7 +364,10 @@ func TestResolveStaticClients(t *testing.T) {
 			got, err := resolveStaticClients(slog.New(slog.DiscardHandler), tt.clients, policies)
 			if tt.errContains != "" {
 				require.ErrorContains(t, err, tt.errContains)
-				assert.NotContains(t, err.Error(), "env-secret")
+				assert.NotContains(t, err.Error(), envSecret)
+				if !slices.ContainsFunc(tt.clients, func(c staticClient) bool { return c.ID == envID }) {
+					assert.NotContains(t, err.Error(), envID)
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -342,6 +382,6 @@ func TestResolveStaticClients(t *testing.T) {
 			IDJAGPolicy: &IDJAGPolicy{AllowedAudiences: []string{"aud"}},
 		}}, policies)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]grants.IDJAGPolicy{"env-client": {AllowedAudiences: []string{"aud"}}}, policies)
+		assert.Equal(t, map[string]grants.IDJAGPolicy{envID: {AllowedAudiences: []string{"aud"}}}, policies)
 	})
 }

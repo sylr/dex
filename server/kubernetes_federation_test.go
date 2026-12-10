@@ -11,12 +11,14 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +60,10 @@ func TestKubernetesFederation(t *testing.T) {
 	})
 
 	t.Run("jwksURL with caFile", func(t *testing.T) {
+		// It opens the cluster's keys to anonymous clients while it runs.
+		if !kube.disposable() {
+			t.Skip("the API server is not on a loopback address: not a disposable cluster")
+		}
 		kube.allowAnonymousIssuerDiscovery(t)
 		dex := newFederatedDex(t, "reporting", nil, federation.Credential{
 			Issuer: issuer, Subject: subject, JWKSURL: kube.server + "/openid/v1/jwks", CAFile: kube.caFile(t),
@@ -77,18 +83,27 @@ func TestKubernetesFederation(t *testing.T) {
 	})
 
 	t.Run("token lifetime is not extended", func(t *testing.T) {
-		// kube-apiserver extends to a year the tokens the kubelet requests
-		// for 3607 seconds, but only for its own audiences: a token for dex
-		// keeps its lifetime, within the default maxTokenAge's reach.
-		var claims struct {
-			IssuedAt int64 `json:"iat"`
-			Expiry   int64 `json:"exp"`
+		// kube-apiserver extends to a year the Pod-bound tokens the kubelet
+		// requests for 3607 seconds, but only for its own audiences: a token
+		// for dex keeps its lifetime, within the default maxTokenAge's reach.
+		pod, podUID := kube.createPod(t, name)
+		lifetime := func(audience string) int64 {
+			var claims struct {
+				IssuedAt int64 `json:"iat"`
+				Expiry   int64 `json:"exp"`
+			}
+			token := kube.boundToken(t, name, audience, 3607, pod, podUID)
+			payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(payload, &claims))
+			return claims.Expiry - claims.IssuedAt
 		}
-		token := kube.token(t, name, "https://dex.example.com", 3607)
-		payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
-		require.NoError(t, err)
-		require.NoError(t, json.Unmarshal(payload, &claims))
-		require.Equal(t, int64(3607), claims.Expiry-claims.IssuedAt)
+		// The control: the API server's own audience is extended, unless the
+		// cluster turned the extension off.
+		if lifetime(issuer) == 3607 {
+			t.Skip("the API server does not extend token expiration")
+		}
+		require.Equal(t, int64(3607), lifetime("https://dex.example.com"))
 	})
 
 	t.Run("dex connector", func(t *testing.T) {
@@ -235,13 +250,23 @@ func newKubeAPI(t *testing.T) *kubeAPI {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var config struct {
+		CurrentContext string `json:"current-context"`
+		Contexts       []struct {
+			Name    string `json:"name"`
+			Context struct {
+				Cluster string `json:"cluster"`
+				User    string `json:"user"`
+			} `json:"context"`
+		} `json:"contexts"`
 		Clusters []struct {
+			Name    string `json:"name"`
 			Cluster struct {
 				Server string `json:"server"`
 				CAData string `json:"certificate-authority-data"`
 			} `json:"cluster"`
 		} `json:"clusters"`
 		Users []struct {
+			Name string `json:"name"`
 			User struct {
 				CertData string `json:"client-certificate-data"`
 				KeyData  string `json:"client-key-data"`
@@ -249,20 +274,44 @@ func newKubeAPI(t *testing.T) *kubeAPI {
 		} `json:"users"`
 	}
 	require.NoError(t, yaml.Unmarshal(data, &config))
-	require.NotEmpty(t, config.Clusters, "kubeconfig without cluster")
-	require.NotEmpty(t, config.Users, "kubeconfig without user")
+	// The cluster of the current context, as kubectl would use: never
+	// whichever comes first.
+	require.NotEmpty(t, config.CurrentContext, "kubeconfig without current-context")
+	ctxIndex := slices.IndexFunc(config.Contexts, func(c struct {
+		Name    string `json:"name"`
+		Context struct {
+			Cluster string `json:"cluster"`
+			User    string `json:"user"`
+		} `json:"context"`
+	}) bool {
+		return c.Name == config.CurrentContext
+	})
+	require.NotEqual(t, -1, ctxIndex, "current-context %q not in the kubeconfig", config.CurrentContext)
+	current := config.Contexts[ctxIndex].Context
+	var server, caData, certData, keyData string
+	for _, c := range config.Clusters {
+		if c.Name == current.Cluster {
+			server, caData = c.Cluster.Server, c.Cluster.CAData
+		}
+	}
+	for _, u := range config.Users {
+		if u.Name == current.User {
+			certData, keyData = u.User.CertData, u.User.KeyData
+		}
+	}
+	require.NotEmpty(t, server, "cluster %q of the current context not in the kubeconfig", current.Cluster)
 	decode := func(s string) []byte {
 		b, err := base64.StdEncoding.DecodeString(s)
 		require.NoError(t, err)
 		return b
 	}
-	ca := decode(config.Clusters[0].Cluster.CAData)
-	cert, err := tls.X509KeyPair(decode(config.Users[0].User.CertData), decode(config.Users[0].User.KeyData))
-	require.NoError(t, err, "kubeconfig user without client certificate")
+	ca := decode(caData)
+	cert, err := tls.X509KeyPair(decode(certData), decode(keyData))
+	require.NoError(t, err, "user %q of the current context has no client certificate", current.User)
 	pool := x509.NewCertPool()
 	require.True(t, pool.AppendCertsFromPEM(ca))
 	return &kubeAPI{
-		server: strings.TrimSuffix(config.Clusters[0].Cluster.Server, "/"),
+		server: strings.TrimSuffix(server, "/"),
 		ca:     ca,
 		client: &http.Client{
 			Timeout:   30 * time.Second,
@@ -291,6 +340,29 @@ func (k *kubeAPI) do(t *testing.T, method, path string, body any) (int, []byte) 
 	data, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return resp.StatusCode, data
+}
+
+// deleteLater deletes the object at path when the test ends, and fails the
+// test if it could not.
+func (k *kubeAPI) deleteLater(t *testing.T, path string) {
+	t.Helper()
+	t.Cleanup(func() {
+		status, data := k.do(t, http.MethodDelete, path, nil)
+		if status != http.StatusOK && status != http.StatusAccepted && status != http.StatusNotFound {
+			t.Errorf("delete %s: %d %s", path, status, data)
+		}
+	})
+}
+
+// disposable reports whether the API server listens on a loopback address,
+// as kind's does: the cluster is then taken to be a disposable test cluster.
+func (k *kubeAPI) disposable() bool {
+	u, err := url.Parse(k.server)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
 func (k *kubeAPI) get(t *testing.T, path string) []byte {
@@ -335,7 +407,7 @@ func (k *kubeAPI) createServiceAccount(t *testing.T, name string) string {
 		time.Sleep(500 * time.Millisecond)
 	}
 	require.Equal(t, http.StatusCreated, status, "create service account: %s", data)
-	t.Cleanup(func() { k.do(t, http.MethodDelete, path+"/"+name, nil) })
+	k.deleteLater(t, path+"/"+name)
 	var sa struct {
 		Metadata struct {
 			UID string `json:"uid"`
@@ -370,6 +442,58 @@ func (k *kubeAPI) token(t *testing.T, name, audience string, seconds int) string
 	return tr.Status.Token
 }
 
+// createPod creates a Pod of the service account that is never scheduled, so
+// that tokens can be bound to it as the kubelet binds them, and returns its
+// name and UID. It is deleted when the test ends.
+func (k *kubeAPI) createPod(t *testing.T, serviceAccount string) (string, string) {
+	t.Helper()
+	name := serviceAccount + "-pod"
+	path := "/api/v1/namespaces/default/pods"
+	status, data := k.do(t, http.MethodPost, path, map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": name},
+		"spec": map[string]any{
+			"serviceAccountName": serviceAccount,
+			// No node has this label: the Pod stays pending.
+			"nodeSelector": map[string]string{"dex.example.com/never": "true"},
+			"containers":   []map[string]any{{"name": "pause", "image": "registry.k8s.io/pause:3.10"}},
+		},
+	})
+	require.Equal(t, http.StatusCreated, status, "create pod: %s", data)
+	k.deleteLater(t, path+"/"+name)
+	var pod struct {
+		Metadata struct {
+			UID string `json:"uid"`
+		} `json:"metadata"`
+	}
+	require.NoError(t, json.Unmarshal(data, &pod))
+	return name, pod.Metadata.UID
+}
+
+// boundToken returns a token of the service account for audience, valid for
+// seconds and bound to the Pod, as the kubelet requests it.
+func (k *kubeAPI) boundToken(t *testing.T, name, audience string, seconds int, pod, podUID string) string {
+	t.Helper()
+	status, data := k.do(t, http.MethodPost, "/api/v1/namespaces/default/serviceaccounts/"+name+"/token", map[string]any{
+		"apiVersion": "authentication.k8s.io/v1",
+		"kind":       "TokenRequest",
+		"spec": map[string]any{
+			"audiences":         []string{audience},
+			"expirationSeconds": seconds,
+			"boundObjectRef":    map[string]any{"apiVersion": "v1", "kind": "Pod", "name": pod, "uid": podUID},
+		},
+	})
+	require.Equal(t, http.StatusCreated, status, "token request: %s", data)
+	var tr struct {
+		Status struct {
+			Token string `json:"token"`
+		} `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal(data, &tr))
+	return tr.Status.Token
+}
+
 // allowAnonymousIssuerDiscovery lets unauthenticated clients read the
 // cluster's discovery document and keys, as dex does, until the test ends.
 func (k *kubeAPI) allowAnonymousIssuerDiscovery(t *testing.T) {
@@ -384,7 +508,7 @@ func (k *kubeAPI) allowAnonymousIssuerDiscovery(t *testing.T) {
 		"subjects":   []map[string]any{{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:unauthenticated"}},
 	})
 	require.Equal(t, http.StatusCreated, status, "create cluster role binding: %s", data)
-	t.Cleanup(func() { k.do(t, http.MethodDelete, path+"/"+name, nil) })
+	k.deleteLater(t, path+"/"+name)
 
 	// Wait for the authorizer to see the binding.
 	pool := x509.NewCertPool()

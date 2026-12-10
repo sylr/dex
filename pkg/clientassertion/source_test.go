@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +59,11 @@ func jwt(t *testing.T, claims map[string]any) string {
 	return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(payload) + ".c2ln"
 }
 
+// rawJWT returns an unsigned JWT with a raw JSON payload.
+func rawJWT(payload string) string {
+	return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".c2ln"
+}
+
 func rewrite(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -66,7 +73,7 @@ func rewrite(t *testing.T, path, content string) {
 
 func mustAssertion(t *testing.T, s *source) string {
 	t.Helper()
-	got, err := s.Assertion()
+	got, _, err := s.Assertion()
 	if err != nil {
 		t.Fatalf("Assertion: %v", err)
 	}
@@ -117,7 +124,7 @@ func TestSourceUnknownLifetime(t *testing.T) {
 		"no exp":          jwt(t, map[string]any{"iat": epoch.Unix()}),
 		"bad payload":     "a.!!!.c",
 		"exp not numeric": jwt(t, map[string]any{"exp": "soon"}),
-		"exp overflowing": jwt(t, map[string]any{"exp": 1e300}),
+		"exp too large":   jwt(t, map[string]any{"exp": 1e300}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, path, clock := newTestSource(t, content)
@@ -153,6 +160,38 @@ func TestSourceLifetimeWithoutIat(t *testing.T) {
 	}
 }
 
+func TestSourceNumericDates(t *testing.T) {
+	for name, tc := range map[string]struct {
+		payload string
+		expired bool
+	}{
+		// Beyond what time.Duration holds in nanoseconds: still far future.
+		"exp past int64 nanoseconds": {`{"exp":9223372037}`, false},
+		"exp 1e10":                   {`{"exp":10000000000}`, false},
+		"fractional exp":             {`{"exp":` + jsonNumber(epoch.Add(time.Hour)) + `.5}`, false},
+		"exp zero":                   {`{"exp":0}`, true},
+		"negative exp":               {`{"exp":-1}`, true},
+		// A malformed iat must not hide a valid exp.
+		"malformed iat, past exp": {`{"iat":"unknown","exp":` + jsonNumber(epoch.Add(-time.Minute)) + `}`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _ := newTestSource(t, rawJWT(tc.payload))
+			_, _, err := s.Assertion()
+			if tc.expired && (err == nil || !strings.Contains(err.Error(), "expired")) {
+				t.Errorf("Assertion: %v, want an expiry error", err)
+			}
+			if !tc.expired && err != nil {
+				t.Errorf("Assertion: %v", err)
+			}
+		})
+	}
+}
+
+// jsonNumber formats t as a NumericDate.
+func jsonNumber(t time.Time) string {
+	return strconv.FormatInt(t.Unix(), 10)
+}
+
 func TestSourceWaitsForTheFileToBeReplaced(t *testing.T) {
 	first := jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(10 * time.Minute).Unix()})
 	s, path, clock := newTestSource(t, first)
@@ -174,13 +213,85 @@ func TestSourceWaitsForTheFileToBeReplaced(t *testing.T) {
 	}
 }
 
-func TestSourceInvalidate(t *testing.T) {
+func TestSourceRecoversFromExpiredToken(t *testing.T) {
+	for name, claims := range map[string]map[string]any{
+		"without iat":    {"exp": epoch.Add(-time.Minute).Unix()},
+		"iat after exp":  {"iat": epoch.Unix(), "exp": epoch.Add(-time.Minute).Unix()},
+		"expired normal": {"iat": epoch.Add(-time.Hour).Unix(), "exp": epoch.Add(-time.Minute).Unix()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, path, clock := newTestSource(t, jwt(t, claims))
+			if _, _, err := s.Assertion(); err == nil || !strings.Contains(err.Error(), "expired") {
+				t.Fatalf("Assertion: %v, want an expiry error", err)
+			}
+			fresh := jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(time.Hour).Unix()})
+			rewrite(t, path, fresh)
+
+			clock.advance(minRereadInterval - time.Second)
+			if _, _, err := s.Assertion(); err == nil {
+				t.Error("file read again within minRereadInterval")
+			}
+			clock.advance(time.Second)
+			if got := mustAssertion(t, s); got != fresh {
+				t.Error("replacement not picked up after minRereadInterval")
+			}
+		})
+	}
+}
+
+func TestSourceExpiresWhileCached(t *testing.T) {
+	short := jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(5 * time.Second).Unix()})
+	s, _, clock := newTestSource(t, short)
+	mustAssertion(t, s)
+	clock.advance(5 * time.Second)
+	if _, _, err := s.Assertion(); err == nil {
+		t.Error("expired cached token returned")
+	}
+}
+
+func TestSourceFailedReadsAreRateLimited(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	clock := &fakeClock{now: epoch}
+	s := newSource(path)
+	s.now = clock.Now
+
+	if _, _, err := s.Assertion(); err == nil {
+		t.Fatal("Assertion of a missing file succeeded")
+	}
+	rewrite(t, path, "jwt")
+	clock.advance(minRereadInterval - time.Second)
+	if _, _, err := s.Assertion(); err == nil {
+		t.Error("file read again within minRereadInterval of a failed read")
+	}
+	clock.advance(time.Second)
+	if got := mustAssertion(t, s); got != "jwt" {
+		t.Errorf("got %q after the file appeared", got)
+	}
+}
+
+func TestSourceKeepsValidTokenWhenReadFails(t *testing.T) {
 	first := jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(time.Hour).Unix()})
 	s, path, clock := newTestSource(t, first)
 	mustAssertion(t, s)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(maxCacheTime)
+	if got := mustAssertion(t, s); got != first {
+		t.Errorf("got %q, want the cached token while the file is missing", got)
+	}
+}
+
+func TestSourceInvalidate(t *testing.T) {
+	first := jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(time.Hour).Unix()})
+	s, path, clock := newTestSource(t, first)
+	_, generation, err := s.Assertion()
+	if err != nil {
+		t.Fatal(err)
+	}
 	rewrite(t, path, "second")
 
-	s.invalidate()
+	s.invalidate(generation)
 	if got := mustAssertion(t, s); got != first {
 		t.Error("file read again within minRereadInterval of the last read")
 	}
@@ -188,55 +299,128 @@ func TestSourceInvalidate(t *testing.T) {
 	if got := mustAssertion(t, s); got != "second" {
 		t.Error("file not read again after invalidate")
 	}
+
+	// A refusal of the first assertion arriving late says nothing about the
+	// second one.
+	rewrite(t, path, "third")
+	s.invalidate(generation)
+	clock.advance(minRereadInterval)
+	if got := mustAssertion(t, s); got != "second" {
+		t.Error("a stale refusal made the file be read again")
+	}
 }
 
-func TestSourceRefusesExpiredAssertion(t *testing.T) {
-	expired := jwt(t, map[string]any{"iat": epoch.Add(-time.Hour).Unix(), "exp": epoch.Add(-time.Minute).Unix()})
-	s, _, _ := newTestSource(t, expired)
-	_, err := s.Assertion()
-	if err == nil || !strings.Contains(err.Error(), "expired") {
-		t.Errorf("Assertion of an expired token: %v, want an expiry error", err)
+// TestSourceFollowsKubeletSwap verifies that a read follows the kubelet's
+// atomic update of a projected volume: the file is a symlink through ..data,
+// itself a symlink swapped to a new directory.
+func TestSourceFollowsKubeletSwap(t *testing.T) {
+	dir := t.TempDir()
+	writeVersion := func(name, content string) {
+		t.Helper()
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rewrite(t, filepath.Join(dir, name, "token"), content)
+	}
+	swap := func(name string) {
+		t.Helper()
+		tmp := filepath.Join(dir, "..data_tmp")
+		if err := os.Symlink(name, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, "..data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeVersion("..v1", "first")
+	swap("..v1")
+	if err := os.Symlink(filepath.Join("..data", "token"), filepath.Join(dir, "token")); err != nil {
+		t.Fatal(err)
 	}
 
-	// A cached token that expires before the file is read again is not sent
-	// either.
-	short := jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(5 * time.Second).Unix()})
-	s, _, clock := newTestSource(t, short)
-	mustAssertion(t, s)
-	clock.advance(5 * time.Second)
-	if _, err := s.Assertion(); err == nil {
-		t.Error("expired cached token sent")
+	clock := &fakeClock{now: epoch}
+	s := newSource(filepath.Join(dir, "token"))
+	s.now = clock.Now
+	if got := mustAssertion(t, s); got != "first" {
+		t.Fatalf("got %q", got)
+	}
+	writeVersion("..v2", "second")
+	swap("..v2")
+	clock.advance(unknownLifetimeCacheTime)
+	if got := mustAssertion(t, s); got != "second" {
+		t.Errorf("got %q after the swap, want the new token", got)
 	}
 }
 
 func TestTransportInvalidatesOnRefusal(t *testing.T) {
-	status := http.StatusBadRequest
-	srv, reqs := newServer(t, func(w http.ResponseWriter, r *http.Request) bool {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		w.Write([]byte(`{"error":"invalid_client"}`))
-		return true
-	})
-	path := writeAssertion(t, jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(time.Hour).Unix()}))
-	client, err := NewHTTPClient(srv.Client(), srv.URL+"/token", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clock := setClock(client)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		reread bool
+	}{
+		{"401", http.StatusUnauthorized, `{"error":"invalid_client"}`, true},
+		{"401 without body", http.StatusUnauthorized, ``, true},
+		{"400 invalid_client", http.StatusBadRequest, `{"error":"invalid_client"}`, true},
+		{"400 invalid_grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, false},
+		{"400 without body", http.StatusBadRequest, ``, false},
+		{"500", http.StatusInternalServerError, ``, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, reqs := newServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+				return true
+			})
+			path := writeAssertion(t, jwt(t, map[string]any{"iat": epoch.Unix(), "exp": epoch.Add(time.Hour).Unix()}))
+			client, err := NewHTTPClient(srv.Client(), srv.URL+"/token", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock := setClock(client)
 
-	post := func() {
-		resp, err := client.Post(srv.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("grant_type=x"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-	}
-	post()
-	rewrite(t, path, "replaced")
-	clock.advance(minRereadInterval)
-	post()
+			post := func() {
+				resp, err := client.Post(srv.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("grant_type=x"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+			}
+			post()
+			rewrite(t, path, "replaced")
+			clock.advance(minRereadInterval)
+			post()
 
-	if got := (*reqs)[1].form.Get("client_assertion"); got != "replaced" {
-		t.Errorf("after a refusal the next request sent %q, want the replaced token", got)
+			got := (*reqs)[1].form.Get("client_assertion") == "replaced"
+			if got != tc.reread {
+				t.Errorf("file read again after the response: %v, want %v", got, tc.reread)
+			}
+		})
+	}
+}
+
+func TestTransportSendsNothingWithExpiredToken(t *testing.T) {
+	for name, payload := range map[string]string{
+		"exp zero":                `{"exp":0}`,
+		"negative exp":            `{"exp":-1}`,
+		"malformed iat, past exp": `{"iat":"unknown","exp":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, reqs := newServer(t, nil)
+			client, err := NewHTTPClient(srv.Client(), srv.URL+"/token", writeAssertion(t, rawJWT(payload)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			setClock(client)
+			resp, err := client.Post(srv.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("grant_type=x"))
+			if err == nil {
+				resp.Body.Close()
+				t.Error("request with an expired token succeeded")
+			}
+			if len(*reqs) != 0 {
+				t.Errorf("%d requests reached the provider", len(*reqs))
+			}
+		})
 	}
 }

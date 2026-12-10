@@ -127,12 +127,15 @@ func (c *Config) Open(id string, logger *slog.Logger) (connector.Connector, erro
 		return nil, fmt.Errorf("invalid groupNameFormat: %s", m.groupNameFormat)
 	}
 
-	conn := &m
-	// Build the assertion client now, so that a bad token URL fails at startup.
-	if _, err := conn.tokenContext(context.Background(), conn.oauth2Config(connector.Scopes{})); err != nil {
-		return nil, err
+	if m.clientAssertion != "" {
+		// The token URL does not depend on the scopes.
+		tokenURL := m.oauth2Config(connector.Scopes{}).Endpoint.TokenURL
+		var err error
+		if m.tokenClient, err = clientassertion.NewHTTPClient(nil, tokenURL, m.clientAssertion); err != nil {
+			return nil, fmt.Errorf("microsoft: %v", err)
+		}
 	}
-	return conn, nil
+	return &m, nil
 }
 
 type connectorData struct {
@@ -153,9 +156,7 @@ type microsoftConnector struct {
 	clientID               string
 	clientSecret           string
 	clientAssertion        string
-	tokenClientOnce        sync.Once
 	tokenClient            *http.Client // token endpoint client with the assertion
-	tokenClientErr         error
 	tenant                 string
 	onlySecurityGroups     bool
 	groupNameFormat        GroupNameFormat
@@ -230,18 +231,14 @@ func (c *microsoftConnector) LoginURL(scopes connector.Scopes, callbackURL, stat
 }
 
 // tokenContext returns the context for requests to the token endpoint. With a
-// client assertion, its HTTP client adds the assertion to those requests. The
-// client is built once and kept, because it caches the assertion; the token URL
-// does not depend on the scopes.
-func (c *microsoftConnector) tokenContext(ctx context.Context, config *oauth2.Config) (context.Context, error) {
+// client assertion, its HTTP client, built by Open and kept because it caches
+// the assertion, adds the assertion to those requests.
+func (c *microsoftConnector) tokenContext(ctx context.Context) (context.Context, error) {
 	if c.clientAssertion == "" {
 		return ctx, nil
 	}
-	c.tokenClientOnce.Do(func() {
-		c.tokenClient, c.tokenClientErr = clientassertion.NewHTTPClient(nil, config.Endpoint.TokenURL, c.clientAssertion)
-	})
-	if c.tokenClientErr != nil {
-		return nil, fmt.Errorf("microsoft: %v", c.tokenClientErr)
+	if c.tokenClient == nil {
+		return nil, errors.New("microsoft: client assertion configured on a connector not built by Open")
 	}
 	return context.WithValue(ctx, oauth2.HTTPClient, c.tokenClient), nil
 }
@@ -256,7 +253,7 @@ func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte,
 
 	ctx := r.Context()
 
-	tokenCtx, err := c.tokenContext(ctx, oauth2Config)
+	tokenCtx, err := c.tokenContext(ctx)
 	if err != nil {
 		return identity, err
 	}
@@ -359,7 +356,7 @@ func (c *microsoftConnector) Refresh(ctx context.Context, s connector.Scopes, id
 	}
 
 	oauth2Config := c.oauth2Config(s)
-	tokenCtx, err := c.tokenContext(ctx, oauth2Config)
+	tokenCtx, err := c.tokenContext(ctx)
 	if err != nil {
 		return identity, err
 	}

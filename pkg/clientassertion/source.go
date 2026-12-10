@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -12,93 +13,132 @@ import (
 const (
 	// maxCacheTime bounds how long an assertion is reused, whatever its
 	// claims say: kube-apiserver can extend a token's expiry to a year while
-	// the kubelet still replaces the file far sooner.
+	// the kubelet still replaces the file far sooner. It is measured as time
+	// elapsed since the read, so a wall clock step does not stretch it.
 	maxCacheTime = 10 * time.Minute
 	// unknownLifetimeCacheTime is how long an assertion without a readable
 	// exp claim is reused.
 	unknownLifetimeCacheTime = time.Minute
-	// minRereadInterval is the least time between two reads of the file, so
-	// that a file the platform has not replaced yet is not read for every
-	// request.
+	// minRereadInterval is the least time between two attempts to read the
+	// file, successful or not, so that a file the platform has not replaced
+	// yet, or cannot be read, is not read for every request.
 	minRereadInterval = 10 * time.Second
 	// rotationFraction is the share of its lifetime after which an assertion
 	// is read again: the kubelet replaces a projected service account token
 	// once it reaches 80% of its lifetime.
 	rotationFraction = 0.8
+	// maxNumericDate is the largest exp or iat accepted, in seconds since the
+	// epoch (year 5138). Larger values are nonsense.
+	maxNumericDate = 1e11
 )
 
-// source reads the assertion file and caches its content. It reads the file
-// again once the assertion reaches rotationFraction of its lifetime, after
-// maxCacheTime, or after invalidate, whichever comes first, and never more
-// often than minRereadInterval.
+// source reads the assertion file and caches its content. The file is read
+// again when the assertion is due: at rotationFraction of its lifetime, after
+// maxCacheTime, once it has expired, or after invalidate. Attempts to read are
+// at least minRereadInterval apart.
+//
+// The cached assertion is reused for many requests, so a provider that accepts
+// each assertion only once (by its jti) cannot be used with it. A Kubernetes
+// projected service account token is itself meant to be reused until the
+// kubelet replaces it.
 type source struct {
 	path string
 	now  func() time.Time
 
-	mu        sync.Mutex
-	assertion string
-	readAt    time.Time
-	refreshAt time.Time
-	expiry    time.Time // zero when unknown
+	mu         sync.Mutex
+	assertion  string    // the last assertion read, "" before the first read
+	generation uint64    // incremented on every read that changes assertion
+	expiry     time.Time // exp of assertion, zero when unknown
+	readAt     time.Time // when assertion was read
+	refreshAt  time.Time // when to read the file again
+	attemptAt  time.Time // when the last read was attempted, successful or not
+	readErr    error     // error of the last attempt, nil when it succeeded
 }
 
 func newSource(path string) *source {
 	return &source{path: path, now: time.Now}
 }
 
-// Assertion returns the cached assertion, reading the file when it is due.
-func (s *source) Assertion() (string, error) {
+// Assertion returns the assertion to send and its generation, reading the file
+// when it is due. It refuses an expired assertion.
+func (s *source) Assertion() (string, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	if s.assertion != "" && now.Before(s.refreshAt) {
-		return s.checkExpiry(now)
-	}
-	if s.assertion != "" && now.Sub(s.readAt) < minRereadInterval {
-		return s.checkExpiry(now)
+	if !s.due(now) || (!s.attemptAt.IsZero() && now.Sub(s.attemptAt) < minRereadInterval) {
+		return s.current(now)
 	}
 
+	s.attemptAt = now
 	assertion, err := ReadFile(s.path)
 	if err != nil {
-		return "", err
+		// Keep a cached assertion that has not expired: the file may be
+		// replaced in a moment, and the token endpoint will tell.
+		s.readErr = err
+		return s.current(s.now())
+	}
+	s.readErr = nil
+	// Sample the clock after the read and the parsing, so that a slow read
+	// cannot hand out an assertion that expired meanwhile.
+	now = s.now()
+	if assertion != s.assertion {
+		s.generation++
 	}
 	s.assertion = assertion
 	s.readAt = now
 	s.expiry, s.refreshAt = schedule(assertion, now)
-	return s.checkExpiry(now)
+	return s.current(now)
 }
 
-// checkExpiry returns the cached assertion unless it has expired: the token
-// endpoint would only refuse it, so say why instead.
-func (s *source) checkExpiry(now time.Time) (string, error) {
-	if !s.expiry.IsZero() && !now.Before(s.expiry) {
-		return "", fmt.Errorf("client assertion in %s expired at %s", s.path, s.expiry.UTC().Format(time.RFC3339))
+// due reports whether the file should be read again.
+func (s *source) due(now time.Time) bool {
+	return s.assertion == "" ||
+		!now.Before(s.refreshAt) ||
+		now.Sub(s.readAt) >= maxCacheTime ||
+		(!s.expiry.IsZero() && !now.Before(s.expiry))
+}
+
+// current returns the cached assertion, or why there is none to send.
+func (s *source) current(now time.Time) (string, uint64, error) {
+	if s.assertion == "" {
+		if s.readErr != nil {
+			return "", 0, s.readErr
+		}
+		return "", 0, fmt.Errorf("read client assertion: %s not read yet", s.path)
 	}
-	return s.assertion, nil
+	if !s.expiry.IsZero() && !now.Before(s.expiry) {
+		// The token endpoint would only refuse it, so say why instead.
+		return "", 0, fmt.Errorf("client assertion in %s expired at %s", s.path, s.expiry.UTC().Format(time.RFC3339))
+	}
+	return s.assertion, s.generation, nil
 }
 
 // invalidate makes the next call read the file again, subject to
-// minRereadInterval: the token endpoint refused the assertion, so it may have
-// been replaced early.
-func (s *source) invalidate() {
+// minRereadInterval, if generation is still the cached assertion: the token
+// endpoint refused it, so it may have been replaced early. A refusal of an
+// older assertion says nothing about the current one.
+func (s *source) invalidate(generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refreshAt = time.Time{}
+	if generation == s.generation {
+		s.refreshAt = time.Time{}
+	}
 }
 
 // schedule returns when assertion expires, zero when unknown, and when to read
-// the file again.
+// the file again, at most maxCacheTime after now.
 func schedule(assertion string, now time.Time) (expiry, refreshAt time.Time) {
 	refreshAt = now.Add(maxCacheTime)
-	exp, iat, ok := lifetime(assertion)
-	if !ok {
+	exp, iat := claims(assertion)
+	if exp.IsZero() {
 		return time.Time{}, now.Add(unknownLifetimeCacheTime)
 	}
 	if iat.IsZero() || iat.After(now) {
 		iat = now
 	}
 	if exp.After(iat) {
+		// Sub saturates rather than overflows for a far exp.
 		rotation := iat.Add(time.Duration(float64(exp.Sub(iat)) * rotationFraction))
 		if rotation.Before(refreshAt) {
 			refreshAt = rotation
@@ -107,42 +147,41 @@ func schedule(assertion string, now time.Time) (expiry, refreshAt time.Time) {
 	return exp, refreshAt
 }
 
-// lifetime reads the exp and iat claims of a JWT without verifying it: the
-// values only decide when to read the file again. ok is false when the
-// assertion is not a JWT with an exp claim; iat is zero when absent.
-func lifetime(assertion string) (exp, iat time.Time, ok bool) {
+// claims reads the exp and iat claims of a JWT without verifying it: the values
+// only decide when to read the file again and whether to send the token. Each
+// is zero when absent or unreadable, and decoded on its own, so a malformed iat
+// does not hide a valid exp.
+func claims(assertion string) (exp, iat time.Time) {
 	parts := strings.Split(assertion, ".")
 	if len(parts) != 3 {
-		return time.Time{}, time.Time{}, false
+		return time.Time{}, time.Time{}
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return time.Time{}, time.Time{}, false
+		return time.Time{}, time.Time{}
 	}
-	var claims struct {
-		Exp *json.Number `json:"exp"`
-		Iat *json.Number `json:"iat"`
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return time.Time{}, time.Time{}
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp == nil {
-		return time.Time{}, time.Time{}, false
-	}
-	exp, ok = numericDate(*claims.Exp)
-	if !ok {
-		return time.Time{}, time.Time{}, false
-	}
-	if claims.Iat != nil {
-		iat, _ = numericDate(*claims.Iat)
-	}
-	return exp, iat, true
+	return numericDate(raw["exp"]), numericDate(raw["iat"])
 }
 
-// numericDate converts a JWT NumericDate, seconds since the epoch.
-func numericDate(n json.Number) (time.Time, bool) {
-	f, err := n.Float64()
-	// Beyond 1e10 (year 2286) the value is nonsense and would overflow
-	// time.Duration.
-	if err != nil || f <= 0 || f > 1e10 {
-		return time.Time{}, false
+// numericDate decodes a JWT NumericDate, seconds since the epoch (RFC 7519 §2).
+// It returns zero for a missing, non-numeric or out of range value. A value at
+// or before the epoch is a date in the past, not an unknown one: it returns
+// the epoch.
+func numericDate(raw json.RawMessage) time.Time {
+	if raw == nil {
+		return time.Time{}
 	}
-	return time.Unix(0, 0).Add(time.Duration(f * float64(time.Second))), true
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || f > maxNumericDate {
+		return time.Time{}
+	}
+	if f <= 0 {
+		return time.Unix(0, 0)
+	}
+	sec, frac := math.Modf(f)
+	return time.Unix(int64(sec), int64(frac*1e9))
 }

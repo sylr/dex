@@ -51,8 +51,11 @@ type Config struct {
 	// ClientAssertion is the path of a file holding a JWT that authenticates
 	// dex to the provider's token endpoint in place of clientSecret, sent as a
 	// client_assertion (RFC 7523), for example a Kubernetes projected service
-	// account token. The file is read again for every token request, so a token
-	// the platform rotates in place keeps working. Exclusive with clientSecret.
+	// account token. The token is cached and the file read again before the
+	// kubelet would replace it, at least every 10 minutes, so a token the
+	// platform rotates in place keeps working. The same token is sent with
+	// several requests: the provider must accept it more than once. The token
+	// endpoint must use https. Exclusive with clientSecret.
 	ClientAssertion string `json:"clientAssertion"`
 
 	// The section to override options discovered automatically from

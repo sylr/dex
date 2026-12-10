@@ -2,6 +2,7 @@ package clientassertion
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,10 +40,15 @@ func ReadFile(path string) (string, error) {
 //
 // The file is not read for every request. When it holds a JWT, it is read
 // again once the token has lived 80% of its lifetime, when the kubelet replaces
-// a projected service account token, and at least every 10 minutes; otherwise
-// every minute. It is also read again after the token endpoint answers 400 or
-// 401, and never more often than every 10 seconds. An expired token is not sent.
-// Keep the returned client: the cache lives in it.
+// a projected service account token, once it has expired, and at least every
+// 10 minutes; otherwise every minute. It is also read again after the token
+// endpoint refuses the client (401, or 400 invalid_client). Attempts to read it
+// are at least 10 seconds apart. An expired token is not sent. Keep the
+// returned client: the cache lives in it.
+//
+// The same assertion is sent with many requests, so the provider must accept
+// an assertion more than once: one that enforces single use of each jti cannot
+// be used. A projected service account token is meant to be reused.
 //
 // The assertion is a bearer credential, so tokenURL must use https; plain http
 // is only accepted for a loopback host, for local development. The returned
@@ -117,7 +123,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	assertion, err := t.source.Assertion()
+	assertion, generation, err := t.source.Assertion()
 	if err != nil {
 		return nil, fmt.Errorf("client assertion: %w", err)
 	}
@@ -144,14 +150,36 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A refused request may mean the assertion was replaced early, for
-	// example after the service account was recreated: read the file again.
-	// The file is never read more often than minRereadInterval, so a client
-	// the provider refuses for another reason does not read it every time.
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
-		t.source.invalidate()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("client assertion: read token response: %w", err)
 	}
-	return redact(resp, assertion)
+	// The provider refused the assertion: it may have been replaced early,
+	// for example after the service account was recreated, so read the file
+	// again. The file is never read more often than minRereadInterval.
+	if refusesClient(resp.StatusCode, respBody) {
+		t.source.invalidate(generation)
+	}
+	return redact(resp, respBody, assertion), nil
+}
+
+// refusesClient reports whether a token endpoint response refuses the client's
+// authentication: a 401, or a 400 with the invalid_client error (RFC 6749
+// §5.2). Other errors, such as invalid_grant for an expired code, say nothing
+// about the assertion.
+func refusesClient(status int, body []byte) bool {
+	switch status {
+	case http.StatusUnauthorized:
+		return true
+	case http.StatusBadRequest:
+		var e struct {
+			Error string `json:"error"`
+		}
+		return json.Unmarshal(body, &e) == nil && e.Error == "invalid_client"
+	default:
+		return false
+	}
 }
 
 // maxResponseSize bounds how much of a token response is read. golang.org/x/oauth2
@@ -161,21 +189,16 @@ const maxResponseSize = 1 << 20
 // redacted replaces the assertion in token endpoint responses.
 const redacted = "[client_assertion]"
 
-// redact removes assertion from the body of resp. golang.org/x/oauth2 puts the
-// body of an error response, or its error_description, in the error it returns,
-// and dex logs that error: a server or proxy that echoes the request would
-// otherwise write the assertion to the logs.
-func redact(resp *http.Response, assertion string) (*http.Response, error) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
-	resp.Body.Close()
-	if err != nil {
-		return nil, fmt.Errorf("client assertion: read token response: %w", err)
-	}
+// redact gives resp the body body without assertion. golang.org/x/oauth2 puts
+// the body of an error response, or its error_description, in the error it
+// returns, and dex logs that error: a server or proxy that echoes the request
+// would otherwise write the assertion to the logs.
+func redact(resp *http.Response, body []byte, assertion string) *http.Response {
 	body = bytes.ReplaceAll(body, []byte(assertion), []byte(redacted))
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	return resp, nil
+	return resp
 }
 
 // isTokenRequest reports whether req is a form POST to the token endpoint. The

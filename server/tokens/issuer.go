@@ -168,6 +168,7 @@ func (i *Issuer) signToken(ctx context.Context, auth Authorization, accessToken,
 		case scope == ScopeProfile:
 			tok.Name = auth.Claims.Username
 			tok.PreferredUsername = auth.Claims.PreferredUsername
+			tok.Picture = auth.Claims.Picture
 		case scope == ScopeFederatedID:
 			tok.FederatedIDClaims = &FederatedIDClaims{
 				ConnectorID: auth.ConnectorID,

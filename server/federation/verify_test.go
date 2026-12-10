@@ -6,6 +6,8 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -71,14 +73,24 @@ func TestStalledFetchDoesNotBlock(t *testing.T) {
 		once.Do(func() { close(stalled) })
 		<-release
 	})
-	defer close(release)
 	now.advance(minFetchInterval)
-	unknown := newRSASigner(t, "unknown")
-	go v.VerifyClientAssertion(context.Background(), clientID, unknown.sign(t, srv.claims(now.Now())))
-	<-stalled
+	unknownToken := newRSASigner(t, "unknown").sign(t, srv.claims(now.Now()))
+	knownToken := s.sign(t, srv.claims(now.Now()))
+
+	var worker sync.WaitGroup
+	worker.Go(func() { v.VerifyClientAssertion(context.Background(), clientID, unknownToken) })
+	t.Cleanup(func() {
+		close(release)
+		worker.Wait()
+	})
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unknown key ID did not start a fetch")
+	}
 
 	done := make(chan error, 1)
-	go func() { done <- v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, srv.claims(now.Now()))) }()
+	go func() { done <- v.VerifyClientAssertion(t.Context(), clientID, knownToken) }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -97,12 +109,14 @@ func TestKeysRefreshedAhead(t *testing.T) {
 	if err := v.VerifyClientAssertion(t.Context(), clientID, first.sign(t, srv.claims(epoch))); err != nil {
 		t.Fatal(err)
 	}
+	keys := v.clients[clientID][0].keys
+	before := keys.published()
 	now.advance(keysRefreshAhead)
 	if err := v.VerifyClientAssertion(t.Context(), clientID, first.sign(t, srv.claims(now.Now()))); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for srv.jwksFetchs.Load() < 2 {
+	for keys.published() == before {
 		if time.Now().After(deadline) {
 			t.Fatal("keys not fetched again in the background")
 		}
@@ -143,14 +157,36 @@ func TestConcurrentRotation(t *testing.T) {
 func TestDiscoveredKeysOnTheIssuersHost(t *testing.T) {
 	s := newRSASigner(t, "rsa")
 	srv := newIssuerServer(t, s)
-	srv.jwksURI.Store(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/openid/v1/jwks")
+	srv.jwksURI.Store("https://keys.example.com/openid/v1/jwks")
 	v := newVerifier(t, &clock{now: epoch}, Credential{Issuer: srv.URL, Subject: subject, CAFile: srv.caFile})
 	err := v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, srv.claims(epoch)))
 	if err == nil || !strings.Contains(err.Error(), "not on the issuer's host") {
 		t.Errorf("VerifyClientAssertion: %v, want a refusal of the jwks_uri", err)
 	}
-	if got := srv.jwksFetchs.Load(); got != 0 {
-		t.Errorf("jwks_uri on another host fetched %d times", got)
+}
+
+func TestSameOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		same bool
+	}{
+		{"https://k8s.example.com", "https://k8s.example.com/openid/v1/jwks", true},
+		{"https://k8s.example.com", "https://K8S.Example.COM/jwks", true},
+		{"https://k8s.example.com", "https://k8s.example.com:443/jwks", true},
+		{"HTTPS://k8s.example.com", "https://k8s.example.com/jwks", true},
+		{"https://[::1]:8443", "https://[0:0:0:0:0:0:0:1]:8443/jwks", true},
+		{"https://k8s.example.com", "https://k8s.example.com:8443/jwks", false},
+		{"https://k8s.example.com", "http://k8s.example.com/jwks", false},
+		{"https://k8s.example.com", "https://keys.example.com/jwks", false},
+		{"https://k8s.example.com", "https://k8s.example.com.evil.com/jwks", false},
+		{"https://127.0.0.1", "https://localhost/jwks", false},
+		{"https://[fe80::1%25eth0]", "https://[fe80::1%25ETH0]/jwks", false},
+		// U+212A KELVIN SIGN folds to k.
+		{"https://k8s.example.com", "https://\u212a8s.example.com/jwks", false},
+	} {
+		if got := sameOrigin(tc.a, tc.b); got != tc.same {
+			t.Errorf("sameOrigin(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.same)
+		}
 	}
 }
 
@@ -349,5 +385,100 @@ func TestTimeBoundaries(t *testing.T) {
 				t.Errorf("VerifyClientAssertion: %v, want success %v", err, tc.ok)
 			}
 		})
+	}
+}
+
+func TestParseJWKSIsExact(t *testing.T) {
+	s := newRSASigner(t, "rsa")
+	pub, err := json.Marshal(s.jwk())
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := func(extra string) string {
+		return `{"keys":[` + strings.TrimSuffix(string(pub), "}") + "," + extra + `}]}`
+	}
+	for _, tc := range []struct {
+		name string
+		set  string
+		kept int
+		ok   bool
+	}{
+		{"null key_ops", with(`"key_ops":null`), 0, true},
+		{"key_ops not an array", with(`"key_ops":"verify"`), 0, true},
+		{"Key_ops does not stand for key_ops", with(`"key_ops":["encrypt"],"Key_ops":["verify"]`), 0, true},
+		{"USE does not stand for use", with(`"use":"enc","USE":"sig"`), 0, true},
+		{"private member", with(`"d":"AQAB"`), 0, true},
+		{"alg not fitting the key", strings.Replace(string(pub), `"alg":"RS256"`, `"alg":"ES256"`, 1), 0, true},
+		{"Keys does not stand for keys", `{"Keys":` + strings.TrimPrefix(with(`"x5t":"x"`), `{"keys":`), 0, false},
+		{"null keys", `{"keys":null}`, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := tc.set
+			if !strings.HasPrefix(set, `{"keys"`) && !strings.HasPrefix(set, `{"Keys"`) {
+				set = `{"keys":[` + set + `]}`
+			}
+			keys, err := parseJWKS([]byte(set))
+			if (err == nil) != tc.ok {
+				t.Fatalf("parseJWKS: %v, want success %v", err, tc.ok)
+			}
+			if len(keys) != tc.kept {
+				t.Errorf("kept %d keys, want %d", len(keys), tc.kept)
+			}
+		})
+	}
+}
+
+func TestNullNotBefore(t *testing.T) {
+	s := newRSASigner(t, "rsa")
+	v := newVerifier(t, &clock{now: epoch}, Credential{Issuer: k8sIssuer, Subject: subject, JWKSFile: writeFile(t, "jwks.json", jwks(t, s))})
+	c := claimsAt(epoch)
+	c["nbf"] = nil
+	if err := v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, c)); err == nil {
+		t.Error("token with a null nbf accepted")
+	}
+}
+
+func TestCanceledRequestReportsCancellation(t *testing.T) {
+	s := newRSASigner(t, "rsa")
+	srv := newIssuerServer(t, s)
+	now := &clock{now: epoch}
+	v := newVerifier(t, now, Credential{Issuer: srv.URL, Subject: subject, CAFile: srv.caFile})
+	if err := v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, srv.claims(epoch))); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	srv.beforeKeys.Store(func() { <-release })
+	t.Cleanup(func() { close(release) })
+	now.advance(minFetchInterval)
+
+	// An unknown key ID waits for a fetch; the request gives up.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err := v.VerifyClientAssertion(ctx, clientID, newRSASigner(t, "unknown").sign(t, srv.claims(now.Now())))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("VerifyClientAssertion: %v, want the context's error", err)
+	}
+}
+
+func TestFetchErrorsAreGeneric(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/bad-redirect", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://evil.example.com/%zz?token=location-secret")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/teapot", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusTeapot)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	for _, path := range []string{"/bad-redirect", "/teapot"} {
+		_, err := get(t.Context(), srv.Client(), srv.URL+path+"?token=query-secret")
+		if err == nil {
+			t.Fatalf("GET %s succeeded", path)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("GET %s: %v quotes a secret", path, err)
+		}
 	}
 }

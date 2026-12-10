@@ -162,9 +162,10 @@ func New(c Config) (*Verifier, error) {
 	v := &Verifier{audience: c.Audience, now: now, logger: logger, clients: make(map[string][]credential, len(c.Clients))}
 	sources := make(map[sourceKey]*keySet)
 	for clientID, client := range c.Clients {
+		// The client ID may come from the environment: never print it.
 		label := client.Label
 		if label == "" {
-			label = fmt.Sprintf("%q", clientID)
+			label = "(unlabeled)"
 		}
 		seen := make(map[Credential]bool, len(client.Credentials))
 		for i, cred := range client.Credentials {
@@ -207,7 +208,7 @@ func newKeySet(c Credential, now func() time.Time) (*keySet, error) {
 			name:  c.JWKSFile,
 			fetch: fileKeys(c.JWKSFile),
 			now:   now,
-			snap:  &snapshot{keys: keys, fetchedAt: now(), generation: 1},
+			snap:  &snapshot{keys: keys, fetchedAt: now()},
 		}, nil
 	}
 	client, err := newHTTPClient(c.CAFile)
@@ -310,6 +311,9 @@ func (v *Verifier) VerifyClientAssertion(ctx context.Context, clientID, assertio
 		matched = true
 		payload, err := cred.keys.verify(ctx, jws)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			errs = append(errs, err)
 			continue
 		}
@@ -402,6 +406,9 @@ func (v *Verifier) checkAudience(raw json.RawMessage) error {
 func numericDate(name string, raw json.RawMessage) (time.Time, error) {
 	if raw == nil {
 		return time.Time{}, fmt.Errorf("assertion has no %s", name)
+	}
+	if string(raw) == "null" {
+		return time.Time{}, fmt.Errorf("assertion has an invalid %s", name)
 	}
 	var f float64
 	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || f < 0 || f > 1e11 {

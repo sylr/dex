@@ -13,12 +13,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-jose/go-jose/v4"
 )
@@ -62,18 +65,19 @@ type keySet struct {
 	inflight  chan struct{} // closed when the running fetch ends
 }
 
-// snapshot is a set of keys as fetched at a time. It is never modified.
+// snapshot is a set of keys as fetched at a time. It is never modified, so a
+// newer set is told by its pointer.
 type snapshot struct {
-	keys       []jose.JSONWebKey
-	fetchedAt  time.Time
-	generation uint64
+	keys      []jose.JSONWebKey
+	fetchedAt time.Time
 }
 
 // verify returns the payload of jws if one of the keys signed it. When the
-// token's key ID is unknown, it fetches the keys again, if minFetchInterval
-// allows, in case the issuer rotated them.
+// token names a key ID that no key has, it fetches the keys again, if
+// minFetchInterval allows, in case the issuer rotated them. Otherwise it only
+// tries keys another request installed meanwhile.
 func (s *keySet) verify(ctx context.Context, jws *jose.JSONWebSignature) ([]byte, error) {
-	snap, err := s.keys(ctx, 0)
+	snap, err := s.keys(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -81,23 +85,33 @@ func (s *keySet) verify(ctx context.Context, jws *jose.JSONWebSignature) ([]byte
 	if payload != nil {
 		return payload, nil
 	}
-	if !known {
-		// Keys another request installed meanwhile count as well.
-		if next, err := s.keys(ctx, snap.generation); err == nil && next.generation != snap.generation {
-			if payload, _ := verifyWith(next.keys, jws); payload != nil {
-				return payload, nil
-			}
+	next := s.published()
+	if !known && jws.Signatures[0].Header.KeyID != "" {
+		if next, err = s.keys(ctx, snap); err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if next != nil && next != snap {
+		if payload, _ := verifyWith(next.keys, jws); payload != nil {
+			return payload, nil
 		}
 	}
 	return nil, fmt.Errorf("no key of %s verifies the signature", s.name)
 }
 
-// keys returns the keys to verify with. With stale zero, it waits for a fetch
+// published returns the keys as they are, without fetching.
+func (s *keySet) published() *snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snap
+}
+
+// keys returns the keys to verify with. With stale nil, it waits for a fetch
 // only when there are no keys or they are older than keysMaxAge, and starts
-// one in the background after keysRefreshAhead. With stale set to the
-// generation of keys that did not verify a token, it waits for newer keys,
-// fetching them if minFetchInterval allows. Waiting stops when ctx is done.
-func (s *keySet) keys(ctx context.Context, stale uint64) (*snapshot, error) {
+// one in the background after keysRefreshAhead. With stale set to keys that
+// did not verify a token, it waits for newer keys, fetching them if
+// minFetchInterval allows. Waiting stops when ctx is done.
+func (s *keySet) keys(ctx context.Context, stale *snapshot) (*snapshot, error) {
 	for {
 		s.mu.Lock()
 		now := s.now()
@@ -105,8 +119,8 @@ func (s *keySet) keys(ctx context.Context, stale uint64) (*snapshot, error) {
 		switch {
 		case snap == nil, now.Sub(snap.fetchedAt) >= keysMaxAge:
 			// Wait for keys.
-		case stale != 0:
-			if snap.generation != stale {
+		case stale != nil:
+			if snap != stale {
 				s.mu.Unlock()
 				return snap, nil
 			}
@@ -131,13 +145,14 @@ func (s *keySet) keys(ctx context.Context, stale uint64) (*snapshot, error) {
 			return nil, ctx.Err()
 		case <-done:
 		}
-		// The fetch ended. Look again: its attempt time throttles another
-		// fetch, so the loop ends.
+		// The fetch ended. Look again: it set the attempt time when it
+		// ended, which throttles another fetch, so the loop ends.
 	}
 }
 
 // startFetchLocked starts a fetch unless one is running or minFetchInterval
-// has not passed since the last attempt. It reports whether a fetch runs.
+// has not passed since the last attempt ended. It reports whether a fetch
+// runs.
 func (s *keySet) startFetchLocked(now time.Time) bool {
 	if s.inflight != nil {
 		return true
@@ -156,13 +171,12 @@ func (s *keySet) startFetchLocked(now time.Time) bool {
 
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		// Throttle from the end of the attempt: a slow failure must not
+		// start another fetch at once.
+		s.attemptAt = s.now()
 		s.fetchErr = err
 		if err == nil {
-			generation := uint64(1)
-			if s.snap != nil {
-				generation = s.snap.generation + 1
-			}
-			s.snap = &snapshot{keys: keys, fetchedAt: s.now(), generation: generation}
+			s.snap = &snapshot{keys: keys, fetchedAt: s.attemptAt}
 		}
 		s.inflight = nil
 		close(done)
@@ -220,43 +234,82 @@ func keyFits(key any, alg jose.SignatureAlgorithm) bool {
 	}
 }
 
+// jwkMembers are the JWK members kept for go-jose: the public key and its
+// metadata. A key with private members is refused.
+var jwkMembers = []string{"kty", "kid", "use", "alg", "n", "e", "crv", "x", "y"}
+
+// privateMembers are the private key members of RSA and EC JWKs (RFC 7518 §6).
+var privateMembers = []string{"d", "p", "q", "dp", "dq", "qi", "oth", "k"}
+
 // parseJWKS parses a JSON Web Key Set, keeping the public keys that can verify
 // RS256 or ES256 signatures. Other keys are skipped rather than failing the
 // whole set. A set with no such key is valid: the issuer has none to trust.
+// Members are read by their exact names: encoding/json, and go-jose with it,
+// would match them case-insensitively.
 func parseJWKS(data []byte) ([]jose.JSONWebKey, error) {
-	var set struct {
-		Keys *[]json.RawMessage `json:"keys"`
-	}
+	var set map[string]json.RawMessage
 	if err := json.Unmarshal(data, &set); err != nil {
 		return nil, fmt.Errorf("parse JWKS: %v", err)
 	}
-	if set.Keys == nil {
-		return nil, errors.New("parse JWKS: no keys member")
+	var rawKeys []json.RawMessage
+	if r, ok := set["keys"]; !ok || isNull(r) || json.Unmarshal(r, &rawKeys) != nil {
+		return nil, errors.New("parse JWKS: keys must be an array")
 	}
-	keys := make([]jose.JSONWebKey, 0, len(*set.Keys))
-	for _, raw := range *set.Keys {
-		var key jose.JSONWebKey
-		if err := key.UnmarshalJSON(raw); err != nil {
-			continue
-		}
-		// go-jose does not keep key_ops (RFC 7517 §4.3).
-		var ops struct {
-			KeyOps *[]string `json:"key_ops"`
-		}
-		if err := json.Unmarshal(raw, &ops); err != nil {
-			continue
-		}
-		switch {
-		case !key.IsPublic() || !key.Valid():
-		case key.Use != "" && key.Use != "sig":
-		case ops.KeyOps != nil && !slices.Contains(*ops.KeyOps, "verify"):
-		case key.Algorithm != "" && key.Algorithm != string(jose.RS256) && key.Algorithm != string(jose.ES256):
-		case !keyFits(key.Key, jose.RS256) && !keyFits(key.Key, jose.ES256):
-		default:
+	keys := make([]jose.JSONWebKey, 0, len(rawKeys))
+	for _, raw := range rawKeys {
+		if key, ok := parseJWK(raw); ok {
 			keys = append(keys, key)
 		}
 	}
 	return keys, nil
+}
+
+// parseJWK parses one key of a JWKS, reporting whether it is kept.
+func parseJWK(raw json.RawMessage) (jose.JSONWebKey, bool) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return jose.JSONWebKey{}, false
+	}
+	for _, name := range privateMembers {
+		if _, ok := members[name]; ok {
+			return jose.JSONWebKey{}, false
+		}
+	}
+	// key_ops, which go-jose does not keep (RFC 7517 §4.3), must allow
+	// verify when present.
+	if r, ok := members["key_ops"]; ok {
+		var ops []string
+		if isNull(r) || json.Unmarshal(r, &ops) != nil || !slices.Contains(ops, "verify") {
+			return jose.JSONWebKey{}, false
+		}
+	}
+	kept := make(map[string]json.RawMessage, len(jwkMembers))
+	for _, name := range jwkMembers {
+		if r, ok := members[name]; ok {
+			kept[name] = r
+		}
+	}
+	canonical, err := json.Marshal(kept)
+	if err != nil {
+		return jose.JSONWebKey{}, false
+	}
+	var key jose.JSONWebKey
+	if err := key.UnmarshalJSON(canonical); err != nil {
+		return jose.JSONWebKey{}, false
+	}
+	switch {
+	case !key.IsPublic() || !key.Valid():
+	case key.Use != "" && key.Use != "sig":
+	case key.Algorithm != "" && !keyFits(key.Key, jose.SignatureAlgorithm(key.Algorithm)):
+	case key.Algorithm == "" && !keyFits(key.Key, jose.RS256) && !keyFits(key.Key, jose.ES256):
+	default:
+		return key, true
+	}
+	return jose.JSONWebKey{}, false
+}
+
+func isNull(raw json.RawMessage) bool {
+	return string(raw) == "null"
 }
 
 // fileKeys returns a fetch function that reads a JWKS file, for example a
@@ -275,16 +328,24 @@ func fileKeys(path string) func(context.Context) ([]jose.JSONWebKey, error) {
 	}
 }
 
-// readFile reads a regular file of at most maxDocumentSize bytes. A FIFO or
-// a device would block or never end.
+// readFile reads a regular file of at most maxDocumentSize bytes. The path is
+// checked before it is opened, because opening a FIFO blocks until a writer
+// comes, and the opened file again, in case the path changed meanwhile.
+// Symbolic links, such as a ConfigMap volume's, are followed.
 func readFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
+	if info, err = f.Stat(); err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
@@ -349,15 +410,64 @@ func discoveredKeys(client *http.Client, issuer string) func(context.Context) ([
 }
 
 // sameOrigin reports whether two URLs have the same scheme, host and port.
+// Ports are compared as numbers, with the scheme's default when omitted; IP
+// addresses as addresses, zone included exactly; host names in ASCII,
+// ignoring case. A host name that is not ASCII is never the same: Unicode
+// case folding could equate names that resolve differently.
 func sameOrigin(a, b string) bool {
 	ua, errA := url.Parse(a)
 	ub, errB := url.Parse(b)
-	return errA == nil && errB == nil &&
-		strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+	if errA != nil || errB != nil || !strings.EqualFold(ua.Scheme, ub.Scheme) {
+		return false
+	}
+	portA, okA := effectivePort(ua)
+	portB, okB := effectivePort(ub)
+	if !okA || !okB || portA != portB {
+		return false
+	}
+	hostA, hostB := ua.Hostname(), ub.Hostname()
+	ipA, errA := netip.ParseAddr(hostA)
+	ipB, errB := netip.ParseAddr(hostB)
+	switch {
+	case errA == nil && errB == nil:
+		return ipA == ipB
+	case errA == nil || errB == nil:
+		return false
+	case !isASCII(hostA) || !isASCII(hostB):
+		return false
+	default:
+		return strings.EqualFold(hostA, hostB)
+	}
+}
+
+func effectivePort(u *url.URL) (int, bool) {
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		return n, err == nil && n > 0 && n < 65536
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return 443, true
+	case "http":
+		return 80, true
+	default:
+		return 0, false
+	}
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // get returns the body of a 200 response to a GET of rawURL. Its errors name
-// the URL without its query, which may hold credentials.
+// the URL without its query, which may hold credentials, and describe a
+// failure by its kind only: a transport error can quote a redirect's
+// Location, and a status its peer's reason text.
 func get(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
 	name := redactURL(rawURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -367,24 +477,44 @@ func get(ctx context.Context, client *http.Client, rawURL string) ([]byte, error
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
-		return nil, fmt.Errorf("GET %s: %v", name, err)
+		return nil, fmt.Errorf("GET %s: %s", name, failureKind(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: %s", name, resp.Status)
+		return nil, fmt.Errorf("GET %s: status %d", name, resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDocumentSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %v", name, err)
+		return nil, fmt.Errorf("GET %s: reading the response failed", name)
 	}
 	if len(data) > maxDocumentSize {
 		return nil, fmt.Errorf("GET %s: response larger than %d bytes", name, maxDocumentSize)
 	}
 	return data, nil
+}
+
+// failureKind describes a transport error without quoting it.
+func failureKind(err error) string {
+	var (
+		certErr     *tls.CertificateVerificationError
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		invalidErr  x509.CertificateInvalidError
+		dnsErr      *net.DNSError
+		opErr       *net.OpError
+	)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timed out or canceled"
+	case errors.As(err, &certErr), errors.As(err, &unknownAuth), errors.As(err, &hostErr), errors.As(err, &invalidErr):
+		return "server certificate not trusted"
+	case errors.As(err, &dnsErr):
+		return "host name not resolved"
+	case errors.As(err, &opErr):
+		return "connection failed"
+	default:
+		return "request failed"
+	}
 }
 
 // redactURL returns rawURL without its query or credentials.

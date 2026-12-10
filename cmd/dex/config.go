@@ -256,7 +256,19 @@ type FederatedCredential struct {
 // UnmarshalJSON refuses unknown fields, whatever the config's setting: a
 // misspelled jwksFile would make dex trust the keys discovery finds, maybe
 // another cluster's, and a misspelled serviceAccountUID would drop the check.
+//
+// A field given as null or empty is refused too: in YAML, `jwksFile:` with no
+// value is null, and would select discovery as if the field were omitted.
 func (c *FederatedCredential) UnmarshalJSON(b []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return fmt.Errorf("federatedCredentials: %v", err)
+	}
+	for name, value := range fields {
+		if s := string(value); s == "null" || s == `""` {
+			return fmt.Errorf("federatedCredentials: %s has no value: omit it instead", name)
+		}
+	}
 	type plain FederatedCredential
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()

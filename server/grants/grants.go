@@ -232,6 +232,16 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, grantType str
 		if !ok {
 			return true
 		}
+	} else if req.ClientAuth.Method == ClientAuthJWTAssertion {
+		// The grant does not authenticate the client: say so rather than
+		// ignore an assertion the client expects to be checked.
+		h.writeError(ctx, w, &oauth2.Error{
+			Type:            oauth2.InvalidClient,
+			Description:     "Client assertions are not accepted for this grant.",
+			Status:          http.StatusUnauthorized,
+			WWWAuthenticate: oauth2.BasicChallenge,
+		})
+		return true
 	}
 
 	// 2. Validate the requested scopes.

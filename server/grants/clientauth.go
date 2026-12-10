@@ -2,7 +2,9 @@ package grants
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -118,7 +120,7 @@ func ClientCredentials(r *http.Request, form url.Values) (ClientAuth, *oauth2.Er
 			return ClientAuth{}, invalidRequest("client_assertion and client_assertion_type must be sent together.")
 		}
 		if assertionType != clientAssertionTypeJWTBearer {
-			return ClientAuth{}, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Unsupported client_assertion_type.", Status: http.StatusUnauthorized}
+			return ClientAuth{}, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Unsupported client_assertion_type.", Status: http.StatusUnauthorized, WWWAuthenticate: oauth2.BasicChallenge}
 		}
 		// RFC 7521 makes client_id optional here, but dex needs it to find
 		// which credentials the assertion is checked against.
@@ -146,9 +148,14 @@ func invalidRequest(description string) *oauth2.Error {
 //     constant time;
 //   - an assertion: no client accepts one yet.
 func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Logger, auth ClientAuth) (storage.Client, *oauth2.Error) {
-	invalidClient := &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized}
-	if auth.FromHeader {
-		invalidClient.WWWAuthenticate = oauth2.BasicChallenge
+	// A 401 carries a challenge (RFC 9110 §15.5.2), whatever the method:
+	// RFC 6749 §5.2 requires it after an Authorization header, and dex has
+	// always answered 401 to other failed authentications.
+	invalidClient := &oauth2.Error{
+		Type:            oauth2.InvalidClient,
+		Description:     "Invalid client credentials.",
+		Status:          http.StatusUnauthorized,
+		WWWAuthenticate: oauth2.BasicChallenge,
 	}
 
 	if auth.ID == "" {
@@ -161,7 +168,9 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 			logger.ErrorContext(ctx, "failed to get client", "err", err)
 			return storage.Client{}, &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
 		}
-		logger.InfoContext(ctx, "unknown client", "client_id", auth.ID, "auth_method", auth.Method)
+		// The submitted ID may be anything, even a credential pasted by
+		// mistake: log a fingerprint of it.
+		logger.InfoContext(ctx, "unknown client", "client_id_sha256", fingerprint(auth.ID), "auth_method", auth.Method)
 		return storage.Client{}, invalidClient
 	}
 
@@ -182,4 +191,11 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 		logger.InfoContext(ctx, "unknown client authentication method", "client_id", client.ID, "auth_method", auth.Method)
 	}
 	return storage.Client{}, invalidClient
+}
+
+// fingerprint returns a short hash of an untrusted value, to log it without
+// its content.
+func fingerprint(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:6])
 }

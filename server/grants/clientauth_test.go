@@ -234,11 +234,8 @@ func TestAuthenticateClient(t *testing.T) {
 				require.NotNil(t, oerr)
 				require.Equal(t, oauth2.InvalidClient, oerr.Type)
 				require.Equal(t, http.StatusUnauthorized, oerr.Status)
-				if tc.auth.FromHeader {
-					require.Equal(t, oauth2.BasicChallenge, oerr.WWWAuthenticate)
-				} else {
-					require.Empty(t, oerr.WWWAuthenticate)
-				}
+				// Every 401 carries a challenge (RFC 9110 §15.5.2).
+				require.Equal(t, oauth2.BasicChallenge, oerr.WWWAuthenticate)
 				return
 			}
 			require.Nil(t, oerr)

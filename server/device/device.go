@@ -165,9 +165,10 @@ func (h *Handler) parseDeviceCodeRequest(r *http.Request) (deviceCodeRequest, *d
 	// short-lived assertion would bind nothing past this request.
 	if clientAuth.Method == grants.ClientAuthJWTAssertion {
 		return deviceCodeRequest{}, &deviceFlowError{
-			status:  http.StatusUnauthorized,
-			code:    oauth2.InvalidClient,
-			message: "client_assertion is not supported by the device flow.",
+			status:          http.StatusUnauthorized,
+			code:            oauth2.InvalidClient,
+			message:         "client_assertion is not supported by the device flow.",
+			wwwAuthenticate: oauth2.BasicChallenge,
 		}
 	}
 

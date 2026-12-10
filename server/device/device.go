@@ -67,17 +67,21 @@ func (h *Handler) Mount(m router.Mux) {
 // handler write a JSON error response; otherwise the message is rendered as an
 // HTML error page.
 type deviceFlowError struct {
-	status  int
-	code    string
-	message string
+	status          int
+	code            string
+	message         string
+	wwwAuthenticate string
 }
 
 // oauth2FlowError turns an OAuth2 error into a flow error written as JSON.
 func oauth2FlowError(e *oauth2.Error) *deviceFlowError {
-	return &deviceFlowError{status: e.Status, code: e.Type, message: e.Description}
+	return &deviceFlowError{status: e.Status, code: e.Type, message: e.Description, wwwAuthenticate: e.WWWAuthenticate}
 }
 
 func (h *Handler) writeFlowError(r *http.Request, w http.ResponseWriter, e *deviceFlowError) {
+	if e.wwwAuthenticate != "" {
+		w.Header().Set("WWW-Authenticate", e.wwwAuthenticate)
+	}
 	if e.code != "" {
 		h.writeError(w, e.code, e.message, e.status)
 		return

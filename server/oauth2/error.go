@@ -19,7 +19,15 @@ type Error struct {
 	// RetryAfter, if set, is sent in the Retry-After header, rounded down to
 	// whole seconds.
 	RetryAfter time.Duration
+	// WWWAuthenticate, if set, is sent in the WWW-Authenticate header: a
+	// client that failed to authenticate with an Authorization header must
+	// get the scheme's challenge (RFC 6749 §5.2).
+	WWWAuthenticate string
 }
+
+// BasicChallenge is the WWW-Authenticate challenge for HTTP Basic
+// authentication of a client.
+const BasicChallenge = `Basic realm="dex"`
 
 func (e *Error) Error() string {
 	if e.Description == "" {

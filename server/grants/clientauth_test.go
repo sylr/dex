@@ -23,6 +23,7 @@ func TestClientCredentials(t *testing.T) {
 		name      string
 		form      string // raw body, so repeated parameters can be expressed
 		basic     *basic
+		headers   []string // raw Authorization header values
 		want      ClientAuth
 		wantError string
 	}{
@@ -131,6 +132,34 @@ func TestClientCredentials(t *testing.T) {
 			basic:     &basic{"%zz", "s3cret"},
 			wantError: oauth2.InvalidRequest,
 		},
+		{
+			name:  "header with an empty password identifies the client only",
+			basic: &basic{"app", ""},
+			want:  ClientAuth{ID: "app", Method: ClientAuthNone},
+		},
+		{
+			name:      "unsupported Authorization scheme",
+			form:      "client_id=app",
+			headers:   []string{"Bearer token"},
+			wantError: oauth2.InvalidClient,
+		},
+		{
+			name:      "malformed Basic header",
+			form:      "client_id=app",
+			headers:   []string{"Basic !!!"},
+			wantError: oauth2.InvalidClient,
+		},
+		{
+			name:      "unusable header and secret in form",
+			form:      "client_id=app&client_secret=s3cret",
+			headers:   []string{"Bearer token"},
+			wantError: oauth2.InvalidRequest,
+		},
+		{
+			name:      "two Authorization headers",
+			headers:   []string{"Basic YXBwOnMzY3JldA==", "Basic YXBwOnMzY3JldA=="},
+			wantError: oauth2.InvalidRequest,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,15 +168,24 @@ func TestClientCredentials(t *testing.T) {
 			if tc.basic != nil {
 				r.SetBasicAuth(tc.basic.id, tc.basic.secret)
 			}
+			for _, h := range tc.headers {
+				r.Header.Add("Authorization", h)
+			}
 			require.NoError(t, r.ParseForm())
 
 			got, oerr := ClientCredentials(r, r.PostForm)
 			if tc.wantError != "" {
 				require.NotNil(t, oerr)
 				require.Equal(t, tc.wantError, oerr.Type)
+				if oerr.Type == oauth2.InvalidClient && len(tc.headers) > 0 {
+					require.Equal(t, oauth2.BasicChallenge, oerr.WWWAuthenticate)
+				}
 				return
 			}
 			require.Nil(t, oerr)
+			if tc.basic != nil {
+				tc.want.FromHeader = true
+			}
 			require.Equal(t, tc.want, got)
 		})
 	}
@@ -185,6 +223,9 @@ func TestAuthenticateClient(t *testing.T) {
 		{"public with a secret, without credential", ClientAuth{ID: "public-with-secret", Method: ClientAuthNone}, false},
 		{"unknown client", ClientAuth{ID: "unknown", Method: ClientAuthNone}, false},
 		{"no client_id", ClientAuth{Method: ClientAuthNone}, false},
+		{"public identified by the header", ClientAuth{ID: "public", Method: ClientAuthNone, FromHeader: true}, true},
+		{"confidential with a wrong header secret", ClientAuth{ID: "confidential", Method: ClientAuthSecretBasic, Secret: "wrong", FromHeader: true}, false},
+		{"confidential identified by the header only", ClientAuth{ID: "confidential", Method: ClientAuthNone, FromHeader: true}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -193,6 +234,11 @@ func TestAuthenticateClient(t *testing.T) {
 				require.NotNil(t, oerr)
 				require.Equal(t, oauth2.InvalidClient, oerr.Type)
 				require.Equal(t, http.StatusUnauthorized, oerr.Status)
+				if tc.auth.FromHeader {
+					require.Equal(t, oauth2.BasicChallenge, oerr.WWWAuthenticate)
+				} else {
+					require.Empty(t, oerr.WWWAuthenticate)
+				}
 				return
 			}
 			require.Nil(t, oerr)

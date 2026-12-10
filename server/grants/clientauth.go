@@ -37,6 +37,9 @@ type ClientAuth struct {
 	Method    ClientAuthMethod
 	Secret    string // client_secret_basic and client_secret_post
 	Assertion string // jwt_assertion
+	// FromHeader reports that the client was identified by an Authorization
+	// header, so a failure must send the Basic challenge.
+	FromHeader bool
 }
 
 // SecretAuth returns the authentication of a client that presented secret, or
@@ -68,10 +71,23 @@ func ClientCredentials(r *http.Request, form url.Values) (ClientAuth, *oauth2.Er
 	assertionType := form.Get("client_assertion_type")
 	hasAssertion := assertion != "" || assertionType != ""
 
-	basicID, basicSecret, hasBasic := r.BasicAuth()
-	if hasBasic {
+	// An Authorization header is a client authentication attempt even when it
+	// is not usable Basic authentication: dex must not ignore it and read the
+	// form instead.
+	switch headers := r.Header.Values("Authorization"); len(headers) {
+	case 0:
+	case 1:
 		if formSecret != "" || hasAssertion {
 			return ClientAuth{}, invalidRequest("Only one client authentication method may be used.")
+		}
+		basicID, basicSecret, ok := r.BasicAuth()
+		if !ok {
+			return ClientAuth{}, &oauth2.Error{
+				Type:            oauth2.InvalidClient,
+				Description:     "Unsupported Authorization header.",
+				Status:          http.StatusUnauthorized,
+				WWWAuthenticate: oauth2.BasicChallenge,
+			}
 		}
 		id, err := url.QueryUnescape(basicID)
 		if err != nil {
@@ -84,7 +100,14 @@ func ClientCredentials(r *http.Request, form url.Values) (ClientAuth, *oauth2.Er
 		if formID != "" && formID != id {
 			return ClientAuth{}, invalidRequest("client_id does not match the Authorization header.")
 		}
-		return ClientAuth{ID: id, Method: ClientAuthSecretBasic, Secret: secret}, nil
+		// Basic with an empty password identifies a client without
+		// authenticating it, like a client_id in the form.
+		if secret == "" {
+			return ClientAuth{ID: id, Method: ClientAuthNone, FromHeader: true}, nil
+		}
+		return ClientAuth{ID: id, Method: ClientAuthSecretBasic, Secret: secret, FromHeader: true}, nil
+	default:
+		return ClientAuth{}, invalidRequest("Only one Authorization header may be sent.")
 	}
 
 	if hasAssertion {
@@ -124,6 +147,9 @@ func invalidRequest(description string) *oauth2.Error {
 //   - an assertion: no client accepts one yet.
 func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Logger, auth ClientAuth) (storage.Client, *oauth2.Error) {
 	invalidClient := &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized}
+	if auth.FromHeader {
+		invalidClient.WWWAuthenticate = oauth2.BasicChallenge
+	}
 
 	if auth.ID == "" {
 		logger.InfoContext(ctx, "missing client_id", "auth_method", auth.Method)

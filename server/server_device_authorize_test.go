@@ -320,6 +320,83 @@ func TestDeviceCodeClientAuthentication(t *testing.T) {
 	}
 }
 
+// TestBasicAuthenticationAtEndpoints verifies, on /token and /device/code, that
+// a failed Basic authentication gets the Basic challenge (RFC 6749 §5.2), that
+// another Authorization scheme is refused rather than ignored, and that a public
+// client may send Basic with an empty password.
+func TestBasicAuthenticationAtEndpoints(t *testing.T) {
+	tests := []struct {
+		name          string
+		basic         [2]string // id, secret; empty id means none
+		header        string    // raw Authorization header, when basic is empty
+		wantStatus    int
+		wantChallenge bool
+	}{
+		{name: "wrong password", basic: [2]string{"conf", "wrong"}, wantStatus: http.StatusUnauthorized, wantChallenge: true},
+		{name: "confidential without password", basic: [2]string{"conf", ""}, wantStatus: http.StatusUnauthorized, wantChallenge: true},
+		{name: "unsupported scheme", header: "Bearer token", wantStatus: http.StatusUnauthorized, wantChallenge: true},
+	}
+	for _, endpoint := range []string{"/token", "/device/code"} {
+		for _, tc := range tests {
+			t.Run(endpoint+" "+tc.name, func(t *testing.T) {
+				httpServer, s := newTestServer(t, nil)
+				defer httpServer.Close()
+				if err := s.storage.CreateClient(t.Context(), storage.Client{
+					ID:           "conf",
+					Secret:       "s3cret",
+					RedirectURIs: []string{s.issuerURL.AbsPath("/device/callback")},
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}}
+				req := httptest.NewRequest(http.MethodPost, s.issuerURL.AbsPath(endpoint), strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				if tc.basic[0] != "" {
+					req.SetBasicAuth(tc.basic[0], tc.basic[1])
+				} else {
+					req.Header.Set("Authorization", tc.header)
+				}
+				rr := httptest.NewRecorder()
+				s.ServeHTTP(rr, req)
+
+				if rr.Code != tc.wantStatus {
+					t.Fatalf("status %d, want %d: %s", rr.Code, tc.wantStatus, rr.Body)
+				}
+				got := rr.Header().Get("WWW-Authenticate")
+				if tc.wantChallenge && got != `Basic realm="dex"` {
+					t.Errorf("WWW-Authenticate = %q, want the Basic challenge", got)
+				}
+			})
+		}
+	}
+}
+
+// TestDeviceCodePublicClientBasicEmptyPassword verifies that a public client
+// that identifies itself with Basic and an empty password, as some libraries
+// do, still gets a device code.
+func TestDeviceCodePublicClientBasicEmptyPassword(t *testing.T) {
+	httpServer, s := newTestServer(t, nil)
+	defer httpServer.Close()
+	if err := s.storage.CreateClient(t.Context(), storage.Client{
+		ID:           "pub",
+		Public:       true,
+		RedirectURIs: []string{s.issuerURL.AbsPath("/device/callback")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, s.issuerURL.AbsPath("/device/code"), strings.NewReader(""))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("pub", "")
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d, want %d: %s", rr.Code, http.StatusOK, rr.Body)
+	}
+}
+
 // TestDeviceCodeCredentialsInQuery verifies that /device/code ignores client
 // credentials sent in the query string, which ends up in access logs.
 func TestDeviceCodeCredentialsInQuery(t *testing.T) {

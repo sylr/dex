@@ -360,6 +360,9 @@ func (h *Handler) writeError(ctx context.Context, w http.ResponseWriter, err err
 	if oerr.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(oerr.RetryAfter.Seconds())))
 	}
+	if oerr.WWWAuthenticate != "" {
+		w.Header().Set("WWW-Authenticate", oerr.WWWAuthenticate)
+	}
 	oauth2.WriteErrorResponse(h.Logger, w, oerr.Type, oerr.Description, oerr.Status)
 }
 

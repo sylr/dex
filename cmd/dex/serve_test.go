@@ -8,6 +8,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dexidp/dex/server/grants"
+	"github.com/dexidp/dex/storage"
 )
 
 func TestNewLogger(t *testing.T) {
@@ -217,4 +220,128 @@ func TestParseCipherSuites(t *testing.T) {
 			tt.validate(t, got)
 		})
 	}
+}
+
+func TestResolveStaticClients(t *testing.T) {
+	const (
+		idEnv     = "DEX_TEST_STATIC_CLIENT_ID"
+		secretEnv = "DEX_TEST_STATIC_CLIENT_SECRET"
+		unsetEnv  = "DEX_TEST_STATIC_CLIENT_UNSET"
+	)
+	t.Setenv(idEnv, "env-client")
+	t.Setenv(secretEnv, "env-secret")
+	t.Setenv(unsetEnv, "")
+
+	client := func(c storage.Client) staticClient { return staticClient{Client: c} }
+
+	tests := []struct {
+		name        string
+		clients     []staticClient
+		want        []storage.Client
+		errContains string
+	}{
+		{
+			name: "literal id and secret",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", Secret: "s"}),
+			},
+			want: []storage.Client{{ID: "a", Name: "A", Secret: "s"}},
+		},
+		{
+			name: "idEnv and secretEnv set",
+			clients: []staticClient{
+				client(storage.Client{IDEnv: idEnv, Name: "A", SecretEnv: secretEnv}),
+			},
+			want: []storage.Client{{ID: "env-client", IDEnv: idEnv, Name: "A", Secret: "env-secret", SecretEnv: secretEnv}},
+		},
+		{
+			name: "secretEnv unset",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", SecretEnv: unsetEnv}),
+			},
+			errContains: `SecretEnv "` + unsetEnv + `" of client "a" is unset or empty`,
+		},
+		{
+			name: "idEnv unset",
+			clients: []staticClient{
+				client(storage.Client{IDEnv: unsetEnv, Name: "A", Secret: "s"}),
+			},
+			errContains: `IDEnv "` + unsetEnv + `" of client "A" is unset or empty`,
+		},
+		{
+			name: "no secret",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A"}),
+			},
+			errContains: `Secret or SecretEnv field is required for client "a"`,
+		},
+		{
+			name: "secret and secretEnv",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", Secret: "s", SecretEnv: secretEnv}),
+			},
+			errContains: `Secret and SecretEnv fields are exclusive for client "a"`,
+		},
+		{
+			name: "id and idEnv",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", IDEnv: idEnv, Name: "A", Secret: "s"}),
+			},
+			errContains: `ID and IDEnv fields are exclusive for client "a"`,
+		},
+		{
+			name: "duplicate literal ids",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", Secret: "s1"}),
+				client(storage.Client{ID: "a", Name: "B", Secret: "s2"}),
+			},
+			errContains: `duplicate static client ID "a"`,
+		},
+		{
+			name: "duplicate ids via idEnv",
+			clients: []staticClient{
+				client(storage.Client{ID: "env-client", Name: "A", Secret: "s1"}),
+				client(storage.Client{IDEnv: idEnv, Name: "B", Secret: "s2"}),
+			},
+			errContains: `duplicate static client ID "env-client"`,
+		},
+		{
+			name: "public client without secret",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", Public: true}),
+			},
+			want: []storage.Client{{ID: "a", Name: "A", Public: true}},
+		},
+		{
+			name: "public client with unset secretEnv",
+			clients: []staticClient{
+				client(storage.Client{ID: "a", Name: "A", Public: true, SecretEnv: unsetEnv}),
+			},
+			want: []storage.Client{{ID: "a", Name: "A", Public: true, SecretEnv: unsetEnv}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policies := make(map[string]grants.IDJAGPolicy)
+			got, err := resolveStaticClients(slog.New(slog.DiscardHandler), tt.clients, policies)
+			if tt.errContains != "" {
+				require.ErrorContains(t, err, tt.errContains)
+				assert.NotContains(t, err.Error(), "env-secret")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("idJAG policy keyed by resolved id", func(t *testing.T) {
+		policies := make(map[string]grants.IDJAGPolicy)
+		_, err := resolveStaticClients(slog.New(slog.DiscardHandler), []staticClient{{
+			Client:      storage.Client{IDEnv: idEnv, Name: "A", Secret: "s"},
+			IDJAGPolicy: &IDJAGPolicy{AllowedAudiences: []string{"aud"}},
+		}}, policies)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]grants.IDJAGPolicy{"env-client": {AllowedAudiences: []string{"aud"}}}, policies)
+	})
 }

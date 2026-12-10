@@ -224,39 +224,9 @@ func runServe(options serveOptions) error {
 
 	idJAGPolicies := make(map[string]grants.IDJAGPolicy)
 	if len(c.StaticClients) > 0 {
-		clients := make([]storage.Client, len(c.StaticClients))
-		for i, sc := range c.StaticClients {
-			client := sc.Client
-			if client.Name == "" {
-				return fmt.Errorf("invalid config: Name field is required for a client")
-			}
-			if client.ID == "" && client.IDEnv == "" {
-				return fmt.Errorf("invalid config: ID or IDEnv field is required for a client")
-			}
-			if client.IDEnv != "" {
-				if client.ID != "" {
-					return fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %q", client.ID)
-				}
-				client.ID = os.Getenv(client.IDEnv)
-			}
-			if client.Secret == "" && client.SecretEnv == "" && !client.Public {
-				return fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %q", client.ID)
-			}
-			if client.SecretEnv != "" {
-				if client.Secret != "" {
-					return fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %q", client.ID)
-				}
-				client.Secret = os.Getenv(client.SecretEnv)
-			}
-			if sc.IDJAGPolicy != nil {
-				idJAGPolicies[client.ID] = grants.IDJAGPolicy{
-					AllowedAudiences:  sc.IDJAGPolicy.AllowedAudiences,
-					AllowedScopes:     sc.IDJAGPolicy.AllowedScopes,
-					AudienceClientIDs: sc.IDJAGPolicy.AudienceClientIDs,
-				}
-			}
-			logger.Info("config static client", "client_name", client.Name)
-			clients[i] = client
+		clients, err := resolveStaticClients(logger, c.StaticClients, idJAGPolicies)
+		if err != nil {
+			return err
 		}
 		s = storage.WithStaticClients(s, clients)
 	}
@@ -978,4 +948,59 @@ func buildMFAProviders(authenticators []MFAAuthenticator, issuerURL string, logg
 		}
 	}
 	return providers
+}
+
+// resolveStaticClients resolves the idEnv and secretEnv fields of the static
+// clients, then validates the resolved values. Validating before resolving
+// would accept an unset variable and leave a confidential client with an empty
+// secret, which then authenticates with no secret at all. It records each ID-JAG
+// policy in idJAGPolicies, keyed by the resolved client ID.
+func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy) ([]storage.Client, error) {
+	clients := make([]storage.Client, len(staticClients))
+	seen := make(map[string]struct{}, len(staticClients))
+	for i, sc := range staticClients {
+		client := sc.Client
+		if client.Name == "" {
+			return nil, fmt.Errorf("invalid config: Name field is required for a client")
+		}
+		if client.ID == "" && client.IDEnv == "" {
+			return nil, fmt.Errorf("invalid config: ID or IDEnv field is required for a client")
+		}
+		if client.IDEnv != "" {
+			if client.ID != "" {
+				return nil, fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %q", client.ID)
+			}
+			client.ID = os.Getenv(client.IDEnv)
+			if client.ID == "" {
+				return nil, fmt.Errorf("invalid config: IDEnv %q of client %q is unset or empty", client.IDEnv, client.Name)
+			}
+		}
+		if _, ok := seen[client.ID]; ok {
+			return nil, fmt.Errorf("invalid config: duplicate static client ID %q", client.ID)
+		}
+		seen[client.ID] = struct{}{}
+
+		if client.SecretEnv != "" {
+			if client.Secret != "" {
+				return nil, fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %q", client.ID)
+			}
+			client.Secret = os.Getenv(client.SecretEnv)
+			if client.Secret == "" && !client.Public {
+				return nil, fmt.Errorf("invalid config: SecretEnv %q of client %q is unset or empty", client.SecretEnv, client.ID)
+			}
+		}
+		if client.Secret == "" && !client.Public {
+			return nil, fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %q", client.ID)
+		}
+		if sc.IDJAGPolicy != nil {
+			idJAGPolicies[client.ID] = grants.IDJAGPolicy{
+				AllowedAudiences:  sc.IDJAGPolicy.AllowedAudiences,
+				AllowedScopes:     sc.IDJAGPolicy.AllowedScopes,
+				AudienceClientIDs: sc.IDJAGPolicy.AudienceClientIDs,
+			}
+		}
+		logger.Info("config static client", "client_name", client.Name)
+		clients[i] = client
+	}
+	return clients, nil
 }

@@ -273,6 +273,19 @@ staticClients:
 #     # maxTokenAge: 1h
 #     # Keys discovered from the issuer must be served on its host; set
 #     # jwksURL for keys served elsewhere. Unknown fields are refused here.
+#
+# What to know before relying on it:
+# - A token is a bearer credential, accepted again and again until it is
+#   older than maxTokenAge or expires: dex keeps no record of the tokens it
+#   has seen. Without serviceAccountUID, a service account deleted and
+#   recreated with the same name is trusted again at once.
+# - Fetched keys are used for an hour, and for up to 24 hours more while
+#   they cannot be fetched again; dex logs each failed fetch. While no keys
+#   can be had, dex answers 503, not invalid_client.
+# - To stop trusting a cluster key at once, for example after it leaked,
+#   remove the federated credential, or replace its jwksFile, and restart
+#   dex: an issuer that stops serving a key is only noticed at the next
+#   fetch.
 
 #  - id: example-device-client
 #    redirectURIs:

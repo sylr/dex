@@ -54,8 +54,9 @@ type Config struct {
 	// account token. The token is cached and the file read again before the
 	// kubelet would replace it, at least every 10 minutes, so a token the
 	// platform rotates in place keeps working. The same token is sent with
-	// several requests: the provider must accept it more than once. The token
-	// endpoint must use https. Exclusive with clientSecret.
+	// several requests: the provider must accept it more than once. The issuer,
+	// discovery and the token endpoint must use verified https, and
+	// insecureSkipVerify is refused. Exclusive with clientSecret.
 	ClientAssertion string `json:"clientAssertion"`
 
 	// The section to override options discovered automatically from
@@ -317,8 +318,31 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		return nil, err
 	}
 
+	// Discovery decides where the assertion goes: with one, it must be as
+	// trustworthy as the token request itself.
+	discoveryClient := httpClient
+	if c.ClientAssertion != "" {
+		if c.InsecureSkipVerify {
+			return nil, errors.New("oidc: insecureSkipVerify cannot be used with clientAssertion")
+		}
+		if err := clientassertion.RequireSecureURL(c.Issuer); err != nil {
+			return nil, fmt.Errorf("oidc: issuer, with clientAssertion: %v", err)
+		}
+		client := *httpClient
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := clientassertion.RequireSecureURL(req.URL.String()); err != nil {
+				return fmt.Errorf("discovery redirect, with clientAssertion: %v", err)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		discoveryClient = &client
+	}
+
 	bgctx, cancel := context.WithCancel(context.Background())
-	ctx := context.WithValue(bgctx, oauth2.HTTPClient, httpClient)
+	ctx := context.WithValue(bgctx, oauth2.HTTPClient, discoveryClient)
 	if c.IssuerAlias != "" {
 		ctx = oidc.InsecureIssuerURLContext(ctx, c.IssuerAlias)
 	}

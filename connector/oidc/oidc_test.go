@@ -1371,6 +1371,33 @@ func TestClientAssertionRequiresHTTPS(t *testing.T) {
 	require.ErrorContains(t, err, "must use https")
 }
 
+// TestClientAssertionRequiresTrustedDiscovery checks that discovery, which
+// chooses where the assertion is sent, is held to the same standard as the
+// token request.
+func TestClientAssertionRequiresTrustedDiscovery(t *testing.T) {
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://idp.example.com"+r.URL.Path, http.StatusFound)
+	}))
+	defer redirecting.Close()
+
+	for _, tc := range []struct {
+		name   string
+		config Config
+		want   string
+	}{
+		{"insecureSkipVerify", Config{Issuer: "https://idp.example.com", InsecureSkipVerify: true}, "insecureSkipVerify"},
+		{"http issuer", Config{Issuer: "http://idp.example.com"}, "must use https"},
+		{"redirect to http", Config{Issuer: redirecting.URL}, "discovery redirect"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.config.ClientID = "clientID"
+			tc.config.ClientAssertion = filepath.Join(t.TempDir(), "token")
+			_, err := newConnector(tc.config)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
 func TestClientAssertionExclusiveWithSecret(t *testing.T) {
 	_, err := newConnector(Config{
 		Issuer:          "https://idp.example.com",

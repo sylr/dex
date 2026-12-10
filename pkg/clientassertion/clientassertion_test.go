@@ -2,6 +2,7 @@ package clientassertion
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -125,21 +126,41 @@ func TestExchangeOverTLS(t *testing.T) {
 	}
 }
 
+// TestEchoedAssertionIsRedacted checks that a token endpoint error that echoes
+// the request, in whatever encoding, does not put the assertion or the refresh
+// token in the error dex logs, and keeps the OAuth error code.
 func TestEchoedAssertionIsRedacted(t *testing.T) {
-	const assertion = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.c2lnbmF0dXJl"
+	const (
+		assertion    = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.c2lnbmF0dXJl"
+		refreshToken = "upstream-refresh-secret"
+	)
 	for _, tc := range []struct {
-		name    string
-		respond func(w http.ResponseWriter, form url.Values)
+		name     string
+		respond  func(w http.ResponseWriter, form url.Values)
+		wantCode string
 	}{
 		{"error_description", func(w http.ResponseWriter, form url.Values) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":"invalid_client","error_description":"bad assertion `+form.Get("client_assertion")+`"}`)
-		}},
+		}, "invalid_client"},
+		{"escaped echo", func(w http.ResponseWriter, form url.Values) {
+			// golang.org/x/oauth2 decodes the escapes: byte replacement in
+			// the raw body would miss it.
+			escaped := strings.ReplaceAll(form.Get("client_assertion"), ".", `\u002e`)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_grant","error_description":"`+escaped+` `+form.Get("refresh_token")+`"}`)
+		}, "invalid_grant"},
+		{"form-encoded echo", func(w http.ResponseWriter, form url.Values) {
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, url.Values{"error": {"invalid_request"}, "error_description": {form.Encode()}}.Encode())
+		}, "invalid_request"},
 		{"raw body", func(w http.ResponseWriter, form url.Values) {
 			w.WriteHeader(http.StatusBadGateway)
 			io.WriteString(w, "upstream rejected "+form.Encode())
-		}},
+		}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) bool {
@@ -156,15 +177,22 @@ func TestEchoedAssertionIsRedacted(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
-			_, err = cfg.Exchange(ctx, "code")
+			// A refresh, so that the request also carries a refresh token.
+			_, err = cfg.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken}).Token()
 			if err == nil {
-				t.Fatal("Exchange succeeded")
+				t.Fatal("refresh succeeded")
 			}
-			if strings.Contains(err.Error(), assertion) {
-				t.Errorf("error carries the assertion: %v", err)
+			for _, secret := range []string{assertion, refreshToken, "eyJzdWIiOiJzZWNyZXQifQ"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error carries %q: %v", secret, err)
+				}
 			}
-			if !strings.Contains(err.Error(), redacted) {
-				t.Errorf("error does not show the redaction: %v", err)
+			var retrieveErr *oauth2.RetrieveError
+			if !errors.As(err, &retrieveErr) {
+				t.Fatalf("error %T is not a RetrieveError", err)
+			}
+			if retrieveErr.ErrorCode != tc.wantCode {
+				t.Errorf("error code %q, want %q", retrieveErr.ErrorCode, tc.wantCode)
 			}
 		})
 	}

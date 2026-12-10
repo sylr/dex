@@ -19,10 +19,17 @@ import (
 // TypeJWTBearer is the client_assertion_type of a JWT client assertion.
 const TypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
+// maxAssertionFileSize bounds the assertion file: a projected token is about
+// a kilobyte.
+const maxAssertionFileSize = 64 << 10
+
 // ReadFile reads the assertion at path. Surrounding whitespace is removed, so
 // a file written with a trailing newline works. An empty file is an error.
+// The file must be a regular file, symbolic links followed, of at most
+// 64 KiB: the path is checked before it is opened, because opening a FIFO
+// would block.
 func ReadFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := readRegularFile(path)
 	if err != nil {
 		return "", fmt.Errorf("read client assertion: %w", err)
 	}
@@ -31,6 +38,59 @@ func ReadFile(path string) (string, error) {
 		return "", fmt.Errorf("read client assertion: %s is empty", path)
 	}
 	return assertion, nil
+}
+
+func readRegularFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err = f.Stat(); err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxAssertionFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxAssertionFileSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxAssertionFileSize)
+	}
+	return b, nil
+}
+
+// RequireSecureURL returns an error unless rawURL is an absolute https URL,
+// or http to a loopback host, without fragment: an assertion is a bearer
+// credential, and so is anything that decides where it is sent.
+func RequireSecureURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("parse %q: %w", rawURL, err)
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%q is not absolute", rawURL)
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return fmt.Errorf("%q has a fragment", rawURL)
+	}
+	switch {
+	case strings.EqualFold(u.Scheme, "https"):
+		return nil
+	case strings.EqualFold(u.Scheme, "http") && isLoopback(u.Hostname()):
+		return nil
+	default:
+		return fmt.Errorf("%q must use https", rawURL)
+	}
 }
 
 // NewHTTPClient returns a client for requests to the token endpoint tokenURL.
@@ -65,22 +125,10 @@ func NewHTTPClient(base *http.Client, tokenURL, path string) (*http.Client, erro
 	if path == "" {
 		return nil, errors.New("client assertion: no file path")
 	}
-	u, err := url.Parse(tokenURL)
-	if err != nil {
-		return nil, fmt.Errorf("client assertion: parse token URL: %w", err)
+	if err := RequireSecureURL(tokenURL); err != nil {
+		return nil, fmt.Errorf("client assertion: token URL: %w", err)
 	}
-	if u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("client assertion: token URL %q is not absolute", tokenURL)
-	}
-	if u.Fragment != "" || u.RawFragment != "" {
-		return nil, fmt.Errorf("client assertion: token URL %q has a fragment", tokenURL)
-	}
-	switch {
-	case strings.EqualFold(u.Scheme, "https"):
-	case strings.EqualFold(u.Scheme, "http") && isLoopback(u.Hostname()):
-	default:
-		return nil, fmt.Errorf("client assertion: token URL %q must use https", tokenURL)
-	}
+	u, _ := url.Parse(tokenURL)
 
 	var (
 		rt      http.RoundTripper = http.DefaultTransport
@@ -91,6 +139,11 @@ func NewHTTPClient(base *http.Client, tokenURL, path string) (*http.Client, erro
 			rt = base.Transport
 		}
 		timeout = base.Timeout
+	}
+	// The assertion must only reach the provider: a transport that does not
+	// verify certificates would hand it to anyone on the path.
+	if t, ok := rt.(*http.Transport); ok && t.TLSClientConfig != nil && t.TLSClientConfig.InsecureSkipVerify {
+		return nil, errors.New("client assertion: the HTTP client does not verify certificates")
 	}
 	return &http.Client{
 		Transport: &transport{base: rt, tokenURL: u, source: newSource(path)},
@@ -155,31 +208,66 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("client assertion: read token response: %w", err)
 	}
+	code := errorCode(resp.Header.Get("Content-Type"), respBody)
 	// The provider refused the assertion: it may have been replaced early,
 	// for example after the service account was recreated, so read the file
 	// again. The file is never read more often than minRereadInterval.
-	if refusesClient(resp.StatusCode, respBody) {
+	if resp.StatusCode == http.StatusUnauthorized || (resp.StatusCode == http.StatusBadRequest && code == "invalid_client") {
 		t.source.invalidate(generation)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return safeError(resp, code), nil
 	}
 	return redact(resp, respBody, assertion), nil
 }
 
-// refusesClient reports whether a token endpoint response refuses the client's
-// authentication: a 401, or a 400 with the invalid_client error (RFC 6749
-// §5.2). Other errors, such as invalid_grant for an expired code, say nothing
-// about the assertion.
-func refusesClient(status int, body []byte) bool {
-	switch status {
-	case http.StatusUnauthorized:
-		return true
-	case http.StatusBadRequest:
+// errorCode returns the OAuth error code of a token endpoint error response,
+// JSON or form-encoded as golang.org/x/oauth2 accepts, or "" when there is
+// none or it is not a plain code.
+func errorCode(contentType string, body []byte) string {
+	var code string
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	switch mediaType {
+	case "application/x-www-form-urlencoded", "text/plain":
+		if values, err := url.ParseQuery(string(body)); err == nil {
+			code = values.Get("error")
+		}
+	default:
 		var e struct {
 			Error string `json:"error"`
 		}
-		return json.Unmarshal(body, &e) == nil && e.Error == "invalid_client"
-	default:
-		return false
+		if json.Unmarshal(body, &e) == nil {
+			code = e.Error
+		}
 	}
+	if len(code) == 0 || len(code) > 64 {
+		return ""
+	}
+	for _, r := range code {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return ""
+		}
+	}
+	return code
+}
+
+// safeError replaces an error response with one that holds only its status
+// and OAuth error code. golang.org/x/oauth2 puts the body of an error
+// response, decoded, in the error it returns, and dex logs that error: a
+// server or proxy that echoes the request, even escaped, would otherwise
+// write the assertion, or a refresh token, to the logs. The status text the
+// peer chose is dropped too.
+func safeError(resp *http.Response, code string) *http.Response {
+	body := []byte("{}")
+	if code != "" {
+		body, _ = json.Marshal(map[string]string{"error": code})
+	}
+	resp.Status = fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	resp.Header = http.Header{"Content-Type": {"application/json"}}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	return resp
 }
 
 // maxResponseSize bounds how much of a token response is read. golang.org/x/oauth2
@@ -189,10 +277,8 @@ const maxResponseSize = 1 << 20
 // redacted replaces the assertion in token endpoint responses.
 const redacted = "[client_assertion]"
 
-// redact gives resp the body body without assertion. golang.org/x/oauth2 puts
-// the body of an error response, or its error_description, in the error it
-// returns, and dex logs that error: a server or proxy that echoes the request
-// would otherwise write the assertion to the logs.
+// redact gives a successful response the body body without assertion, in
+// case a provider echoes it.
 func redact(resp *http.Response, body []byte, assertion string) *http.Response {
 	body = bytes.ReplaceAll(body, []byte(assertion), []byte(redacted))
 	resp.Body = io.NopCloser(bytes.NewReader(body))

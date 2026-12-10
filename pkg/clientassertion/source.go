@@ -23,6 +23,10 @@ const (
 	// file, successful or not, so that a file the platform has not replaced
 	// yet, or cannot be read, is not read for every request.
 	minRereadInterval = 10 * time.Second
+	// staleGrace is how long after it is due a cached assertion is still
+	// sent while the file cannot be read, for example while the kubelet
+	// replaces it. An assertion the provider refused is not.
+	staleGrace = time.Minute
 	// rotationFraction is the share of its lifetime after which an assertion
 	// is read again: the kubelet replaces a projected service account token
 	// once it reaches 80% of its lifetime.
@@ -53,6 +57,8 @@ type source struct {
 	refreshAt  time.Time // when to read the file again
 	attemptAt  time.Time // when the last read was attempted, successful or not
 	readErr    error     // error of the last attempt, nil when it succeeded
+	staleAt    time.Time // when the assertion may no longer stand in for a failed read
+	refused    bool      // the token endpoint refused the assertion
 }
 
 func newSource(path string) *source {
@@ -79,6 +85,7 @@ func (s *source) Assertion() (string, uint64, error) {
 		return s.current(s.now())
 	}
 	s.readErr = nil
+	s.refused = false
 	// Sample the clock after the read and the parsing, so that a slow read
 	// cannot hand out an assertion that expired meanwhile.
 	now = s.now()
@@ -88,6 +95,7 @@ func (s *source) Assertion() (string, uint64, error) {
 	s.assertion = assertion
 	s.readAt = now
 	s.expiry, s.refreshAt = schedule(assertion, now)
+	s.staleAt = s.refreshAt.Add(staleGrace)
 	return s.current(now)
 }
 
@@ -111,6 +119,11 @@ func (s *source) current(now time.Time) (string, uint64, error) {
 		// The token endpoint would only refuse it, so say why instead.
 		return "", 0, fmt.Errorf("client assertion in %s expired at %s", s.path, s.expiry.UTC().Format(time.RFC3339))
 	}
+	// The file could not be read again: the cached assertion stands in for
+	// it only for a while, and not once the provider refused it.
+	if s.readErr != nil && (s.refused || !now.Before(s.staleAt)) {
+		return "", 0, s.readErr
+	}
 	return s.assertion, s.generation, nil
 }
 
@@ -123,6 +136,7 @@ func (s *source) invalidate(generation uint64) {
 	defer s.mu.Unlock()
 	if generation == s.generation {
 		s.refreshAt = time.Time{}
+		s.refused = true
 	}
 }
 

@@ -43,6 +43,7 @@ import (
 	"github.com/dexidp/dex/server/apiserver"
 	"github.com/dexidp/dex/server/authflow"
 	"github.com/dexidp/dex/server/connectors"
+	"github.com/dexidp/dex/server/federation"
 	"github.com/dexidp/dex/server/grants"
 	"github.com/dexidp/dex/server/mfa"
 	"github.com/dexidp/dex/server/session"
@@ -223,8 +224,9 @@ func runServe(options serveOptions) error {
 	logger.Info("config storage", "storage_type", c.Storage.Type)
 
 	idJAGPolicies := make(map[string]grants.IDJAGPolicy)
+	federated := make(map[string][]federation.Credential)
 	if len(c.StaticClients) > 0 {
-		clients, err := resolveStaticClients(logger, c.StaticClients, idJAGPolicies)
+		clients, err := resolveStaticClients(logger, c.StaticClients, idJAGPolicies, federated)
 		if err != nil {
 			return err
 		}
@@ -394,6 +396,14 @@ func runServe(options serveOptions) error {
 		}
 		logger.Info("config device requests", "valid_for", deviceRequests)
 		serverConfig.DeviceRequestsValidFor = deviceRequests
+	}
+	if len(federated) > 0 {
+		verifier, err := federation.New(federation.Config{Audience: c.Issuer, Clients: federated, Logger: logger, Now: now})
+		if err != nil {
+			return fmt.Errorf("invalid config: %v", err)
+		}
+		logger.Info("config federated clients", "count", len(federated))
+		serverConfig.ClientAssertions = verifier
 	}
 	if c.OAuth2.TokenExchange.idJAGEnabled() {
 		serverConfig.IDJAG = &grants.IDJAGConfig{Policies: idJAGPolicies}
@@ -958,7 +968,7 @@ func buildMFAProviders(authenticators []MFAAuthenticator, issuerURL string, logg
 //
 // Errors identify a client by its position, name and either its literal id or
 // its idEnv variable name, never by a value read from the environment.
-func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy) ([]storage.Client, error) {
+func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy, federated map[string][]federation.Credential) ([]storage.Client, error) {
 	clients := make([]storage.Client, len(staticClients))
 	seen := make(map[string]int, len(staticClients))
 	for i, sc := range staticClients {
@@ -996,8 +1006,21 @@ func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJ
 				return nil, fmt.Errorf("invalid config: SecretEnv %q of client %s is unset or empty", client.SecretEnv, desc)
 			}
 		}
-		if client.Secret == "" && !client.Public {
-			return nil, fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %s", desc)
+		if len(sc.FederatedCredentials) > 0 {
+			if client.Public {
+				return nil, fmt.Errorf("invalid config: public client %s cannot have federatedCredentials", desc)
+			}
+			creds := make([]federation.Credential, len(sc.FederatedCredentials))
+			for j, fc := range sc.FederatedCredentials {
+				cred, err := fc.credential()
+				if err != nil {
+					return nil, fmt.Errorf("invalid config: federatedCredentials[%d] of client %s: %v", j, desc, err)
+				}
+				creds[j] = cred
+			}
+			federated[client.ID] = creds
+		} else if client.Secret == "" && !client.Public {
+			return nil, fmt.Errorf("invalid config: Secret, SecretEnv or federatedCredentials field is required for client %s", desc)
 		}
 		if sc.IDJAGPolicy != nil {
 			idJAGPolicies[client.ID] = grants.IDJAGPolicy{

@@ -280,6 +280,7 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 			SupportedGrantTypes: rc.grantTypes,
 			IDJAG:               c.IDJAG,
 			IDJAGMetrics:        idJAGMetrics(c),
+			ClientAssertions:    c.ClientAssertions,
 		},
 		&userinfo.Handler{
 			Issuer: s.issuerURL.String(),

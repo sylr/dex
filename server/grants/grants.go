@@ -159,6 +159,9 @@ type Handler struct {
 	SupportedGrantTypes []string
 	IDJAG               *IDJAGConfig
 	IDJAGMetrics        *IDJAGMetrics
+	// ClientAssertions verifies client assertions; nil when no client
+	// accepts one.
+	ClientAssertions ClientAssertionVerifier
 
 	grants map[string]Grant
 }
@@ -351,7 +354,7 @@ func (h *Handler) resolveConnector(ctx context.Context, connID string, client st
 // authenticateClient resolves the client from the parsed credentials. On failure
 // it writes the error response and returns ok=false.
 func (h *Handler) authenticateClient(ctx context.Context, w http.ResponseWriter, req *Request) (storage.Client, bool) {
-	client, oerr := AuthenticateClient(ctx, h.Storage, h.Logger, req.ClientAuth)
+	client, oerr := AuthenticateClient(ctx, h.Storage, h.Logger, h.ClientAssertions, req.ClientAuth)
 	if oerr != nil {
 		h.writeError(ctx, w, oerr)
 		return storage.Client{}, false

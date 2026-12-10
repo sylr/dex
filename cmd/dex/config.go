@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -12,12 +13,14 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/dexidp/dex/pkg/featureflags"
 	"github.com/dexidp/dex/server"
 	"github.com/dexidp/dex/server/connectors"
+	"github.com/dexidp/dex/server/federation"
 	"github.com/dexidp/dex/server/oauth2"
 	"github.com/dexidp/dex/server/signer"
 	"github.com/dexidp/dex/storage"
@@ -220,6 +223,55 @@ type staticClient struct {
 	// IDJAGPolicy lists the audiences and scopes the client may request in an
 	// ID-JAG. A client without it cannot obtain one.
 	IDJAGPolicy *IDJAGPolicy `json:"idJAGPolicies,omitempty"`
+	// FederatedCredentials let the client authenticate with a JWT from a
+	// trusted issuer, such as a Kubernetes projected service account token,
+	// sent as a client_assertion, in place of a secret. A client with them
+	// needs no secret.
+	FederatedCredentials []FederatedCredential `json:"federatedCredentials,omitempty"`
+}
+
+// FederatedCredential trusts the tokens an issuer gives a subject. See
+// federation.Credential.
+type FederatedCredential struct {
+	// Issuer is the token's iss, for example the cluster's
+	// --service-account-issuer.
+	Issuer string `json:"issuer"`
+	// Subject is the token's sub, for example
+	// system:serviceaccount:<namespace>:<name>.
+	Subject string `json:"subject"`
+	// ServiceAccountUID, when set, must be the UID of the token's service
+	// account.
+	ServiceAccountUID string `json:"serviceAccountUID,omitempty"`
+	// JWKSURL or JWKSFile give the issuer's keys; without them, they are
+	// found with OpenID Connect discovery of the issuer.
+	JWKSURL  string `json:"jwksURL,omitempty"`
+	JWKSFile string `json:"jwksFile,omitempty"`
+	// CAFile holds the certificates that verify the discovery and JWKS URLs.
+	CAFile string `json:"caFile,omitempty"`
+	// MaxTokenAge is how old a token may be, such as "1h", the default.
+	MaxTokenAge string `json:"maxTokenAge,omitempty"`
+}
+
+func (c FederatedCredential) credential() (federation.Credential, error) {
+	cred := federation.Credential{
+		Issuer:            c.Issuer,
+		Subject:           c.Subject,
+		ServiceAccountUID: c.ServiceAccountUID,
+		JWKSURL:           c.JWKSURL,
+		JWKSFile:          c.JWKSFile,
+		CAFile:            c.CAFile,
+	}
+	if c.MaxTokenAge != "" {
+		d, err := time.ParseDuration(c.MaxTokenAge)
+		if err != nil {
+			return federation.Credential{}, fmt.Errorf("maxTokenAge: %v", err)
+		}
+		if d <= 0 {
+			return federation.Credential{}, errors.New("maxTokenAge must be positive")
+		}
+		cred.MaxTokenAge = d
+	}
+	return cred, cred.Validate()
 }
 
 // IDJAGPolicy is a client's ID-JAG policy.

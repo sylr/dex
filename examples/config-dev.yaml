@@ -249,6 +249,27 @@ staticClients:
 #   - 'http://127.0.0.1:5556/callback'
 #   name: 'Secure Example App'
 
+# Example of a client authenticated with a Kubernetes service account token,
+# projected into its pod with the audience set to dex's issuer and sent as a
+# client_assertion with client_id, in place of a secret. The token's subject
+# names the service account, not the client.
+# - id: reporting
+#   name: 'Reporting job'
+#   federatedCredentials:
+#   - issuer: https://kubernetes.default.svc.cluster.local
+#     subject: system:serviceaccount:apps:reporting
+#     # Optional: the service account's UID, so that a service account
+#     # recreated with the same name is not trusted.
+#     # serviceAccountUID: 6f1c2b8e-1d6a-4c55-9a3c-3a1e1b8e0f42
+#     # The cluster's keys: from OpenID Connect discovery of the issuer by
+#     # default, or from jwksURL, or from jwksFile, such as a copy of
+#     # /openid/v1/jwks, for a cluster dex cannot reach.
+#     # jwksURL: https://k8s.example.com/openid/v1/jwks
+#     # caFile: /etc/dex/k8s-ca.crt
+#     jwksFile: /etc/dex/cluster-a-jwks.json
+#     # How old a token may be; defaults to 1h.
+#     # maxTokenAge: 1h
+
 #  - id: example-device-client
 #    redirectURIs:
 #      - /device/callback

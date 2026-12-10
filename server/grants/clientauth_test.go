@@ -1,6 +1,8 @@
 package grants
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -201,9 +203,12 @@ func TestAuthenticateClient(t *testing.T) {
 		{ID: "no-secret"},
 		{ID: "public", Public: true},
 		{ID: "public-with-secret", Public: true, Secret: "s3cret"},
+		// A client with federated credentials and no secret.
+		{ID: "federated"},
 	} {
 		require.NoError(t, s.CreateClient(t.Context(), c))
 	}
+	assertions := fakeAssertions{"federated": "federated-jwt"}
 
 	tests := []struct {
 		name string
@@ -215,6 +220,10 @@ func TestAuthenticateClient(t *testing.T) {
 		{"confidential with a wrong secret", ClientAuth{ID: "confidential", Method: ClientAuthSecretPost, Secret: "wrong"}, false},
 		{"confidential without credential", ClientAuth{ID: "confidential", Method: ClientAuthNone}, false},
 		{"confidential with an assertion", ClientAuth{ID: "confidential", Method: ClientAuthJWTAssertion, Assertion: "jwt"}, false},
+		{"federated with its assertion", ClientAuth{ID: "federated", Method: ClientAuthJWTAssertion, Assertion: "federated-jwt"}, true},
+		{"federated with another assertion", ClientAuth{ID: "federated", Method: ClientAuthJWTAssertion, Assertion: "other-jwt"}, false},
+		{"federated with an empty secret", ClientAuth{ID: "federated", Method: ClientAuthSecretPost}, false},
+		{"federated without credential", ClientAuth{ID: "federated", Method: ClientAuthNone}, false},
 		{"no secret without credential", ClientAuth{ID: "no-secret", Method: ClientAuthNone}, false},
 		{"no secret with an empty secret", ClientAuth{ID: "no-secret", Method: ClientAuthSecretPost}, false},
 		{"public without credential", ClientAuth{ID: "public", Method: ClientAuthNone}, true},
@@ -229,7 +238,7 @@ func TestAuthenticateClient(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			client, oerr := AuthenticateClient(t.Context(), s, logger, tc.auth)
+			client, oerr := AuthenticateClient(t.Context(), s, logger, assertions, tc.auth)
 			if !tc.ok {
 				require.NotNil(t, oerr)
 				require.Equal(t, oauth2.InvalidClient, oerr.Type)
@@ -242,6 +251,25 @@ func TestAuthenticateClient(t *testing.T) {
 			require.Equal(t, tc.auth.ID, client.ID)
 		})
 	}
+}
+
+// fakeAssertions accepts, for each client ID, one assertion.
+type fakeAssertions map[string]string
+
+func (f fakeAssertions) VerifyClientAssertion(_ context.Context, clientID, assertion string) error {
+	if want, ok := f[clientID]; ok && assertion == want {
+		return nil
+	}
+	return errors.New("invalid assertion")
+}
+
+func TestAuthenticateClientWithoutAssertionVerifier(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	s := memory.New(logger)
+	require.NoError(t, s.CreateClient(t.Context(), storage.Client{ID: "federated"}))
+	_, oerr := AuthenticateClient(t.Context(), s, logger, nil, ClientAuth{ID: "federated", Method: ClientAuthJWTAssertion, Assertion: "jwt"})
+	require.NotNil(t, oerr)
+	require.Equal(t, oauth2.InvalidClient, oerr.Type)
 }
 
 func TestSecretAuth(t *testing.T) {

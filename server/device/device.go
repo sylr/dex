@@ -248,7 +248,7 @@ func (h *Handler) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Issue a code only to a client that can complete the flow.
-	if _, oerr := grants.AuthenticateClient(r.Context(), h.Storage, h.Logger, req.clientAuth); oerr != nil {
+	if _, oerr := grants.AuthenticateClient(r.Context(), h.Storage, h.Logger, nil, req.clientAuth); oerr != nil {
 		h.writeFlowError(r, w, oauth2FlowError(oerr))
 		return
 	}
@@ -418,7 +418,7 @@ func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Req
 		return "", &deviceFlowError{status: http.StatusBadRequest, message: "Invalid or expired auth code."}
 	}
 
-	client, oerr := grants.AuthenticateClient(ctx, h.Storage, h.Logger, grants.SecretAuth(deviceReq.ClientID, deviceReq.ClientSecret))
+	client, oerr := grants.AuthenticateClient(ctx, h.Storage, h.Logger, nil, grants.SecretAuth(deviceReq.ClientID, deviceReq.ClientSecret))
 	if oerr != nil {
 		return "", oauth2FlowError(oerr)
 	}

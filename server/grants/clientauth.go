@@ -142,12 +142,21 @@ func invalidRequest(description string) *oauth2.Error {
 	return &oauth2.Error{Type: oauth2.InvalidRequest, Description: description, Status: http.StatusBadRequest}
 }
 
+// ClientAssertionVerifier checks the client assertion of a client that
+// authenticates with ClientAuthJWTAssertion.
+type ClientAssertionVerifier interface {
+	// VerifyClientAssertion returns an error, for the logs, unless assertion
+	// authenticates the client.
+	VerifyClientAssertion(ctx context.Context, clientID, assertion string) error
+}
+
 // AuthenticateClient looks the client up and checks the credential auth carries:
 //   - none: only a public client without a secret;
 //   - a secret: the client's secret, which must not be empty, compared in
 //     constant time;
-//   - an assertion: no client accepts one yet.
-func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Logger, auth ClientAuth) (storage.Client, *oauth2.Error) {
+//   - an assertion: assertions, which is nil when no client accepts one,
+//     must verify it.
+func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Logger, assertions ClientAssertionVerifier, auth ClientAuth) (storage.Client, *oauth2.Error) {
 	// A 401 carries a challenge (RFC 9110 §15.5.2), whatever the method:
 	// RFC 6749 §5.2 requires it after an Authorization header, and dex has
 	// always answered 401 to other failed authentications.
@@ -186,7 +195,15 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 		}
 		logger.InfoContext(ctx, "invalid client_secret", "client_id", client.ID, "auth_method", auth.Method)
 	case ClientAuthJWTAssertion:
-		logger.InfoContext(ctx, "client assertions are not supported", "client_id", client.ID)
+		if assertions == nil {
+			logger.InfoContext(ctx, "client assertions are not supported", "client_id", client.ID)
+			break
+		}
+		if err := assertions.VerifyClientAssertion(ctx, client.ID, auth.Assertion); err != nil {
+			logger.InfoContext(ctx, "invalid client assertion", "client_id", client.ID, "err", err)
+			break
+		}
+		return client, nil
 	default:
 		logger.InfoContext(ctx, "unknown client authentication method", "client_id", client.ID, "auth_method", auth.Method)
 	}

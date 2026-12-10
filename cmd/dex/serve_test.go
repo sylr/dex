@@ -6,10 +6,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dexidp/dex/server/federation"
 	"github.com/dexidp/dex/server/grants"
 	"github.com/dexidp/dex/storage"
 )
@@ -292,14 +294,14 @@ func TestResolveStaticClients(t *testing.T) {
 			clients: []staticClient{
 				client(storage.Client{ID: "a", Name: "A"}),
 			},
-			errContains: `Secret or SecretEnv field is required for client staticClients[0] (name "A", id "a")`,
+			errContains: `Secret, SecretEnv or federatedCredentials field is required for client staticClients[0] (name "A", id "a")`,
 		},
 		{
 			name: "no secret with idEnv",
 			clients: []staticClient{
 				client(storage.Client{IDEnv: idEnv, Name: "A"}),
 			},
-			errContains: `Secret or SecretEnv field is required for client staticClients[0] (name "A", idEnv "` + idEnv + `")`,
+			errContains: `Secret, SecretEnv or federatedCredentials field is required for client staticClients[0] (name "A", idEnv "` + idEnv + `")`,
 		},
 		{
 			name: "secret and secretEnv",
@@ -375,7 +377,8 @@ func TestResolveStaticClients(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			policies := make(map[string]grants.IDJAGPolicy)
-			got, err := resolveStaticClients(slog.New(slog.DiscardHandler), tt.clients, policies)
+			federated := make(map[string][]federation.Credential)
+			got, err := resolveStaticClients(slog.New(slog.DiscardHandler), tt.clients, policies, federated)
 			if tt.errContains != "" {
 				require.ErrorContains(t, err, tt.errContains)
 				assert.NotContains(t, err.Error(), envSecret)
@@ -394,8 +397,88 @@ func TestResolveStaticClients(t *testing.T) {
 		_, err := resolveStaticClients(slog.New(slog.DiscardHandler), []staticClient{{
 			Client:      storage.Client{IDEnv: idEnv, Name: "A", Secret: "s"},
 			IDJAGPolicy: &IDJAGPolicy{AllowedAudiences: []string{"aud"}},
-		}}, policies)
+		}}, policies, make(map[string][]federation.Credential))
 		require.NoError(t, err)
 		assert.Equal(t, map[string]grants.IDJAGPolicy{envID: {AllowedAudiences: []string{"aud"}}}, policies)
 	})
+}
+
+func TestResolveFederatedStaticClients(t *testing.T) {
+	const idEnv = "DEX_TEST_FEDERATED_CLIENT_ID"
+	t.Setenv(idEnv, "env-id")
+	cred := FederatedCredential{
+		Issuer:      "https://kubernetes.default.svc.cluster.local",
+		Subject:     "system:serviceaccount:auth:dex-a",
+		JWKSURL:     "https://k8s.example.com/openid/v1/jwks",
+		MaxTokenAge: "30m",
+	}
+	with := func(change func(*FederatedCredential)) []FederatedCredential {
+		c := cred
+		change(&c)
+		return []FederatedCredential{c}
+	}
+
+	tests := []struct {
+		name        string
+		client      staticClient
+		want        map[string][]federation.Credential
+		errContains string
+	}{
+		{
+			name:   "no secret needed",
+			client: staticClient{Client: storage.Client{IDEnv: idEnv, Name: "A"}, FederatedCredentials: []FederatedCredential{cred}},
+			want: map[string][]federation.Credential{"env-id": {{
+				Issuer:      cred.Issuer,
+				Subject:     cred.Subject,
+				JWKSURL:     cred.JWKSURL,
+				MaxTokenAge: 30 * time.Minute,
+			}}},
+		},
+		{
+			name:   "secret kept for a migration",
+			client: staticClient{Client: storage.Client{ID: "a", Name: "A", Secret: "s"}, FederatedCredentials: with(func(c *FederatedCredential) { c.MaxTokenAge = "" })},
+			want: map[string][]federation.Credential{"a": {{
+				Issuer:  cred.Issuer,
+				Subject: cred.Subject,
+				JWKSURL: cred.JWKSURL,
+			}}},
+		},
+		{
+			name:        "public client",
+			client:      staticClient{Client: storage.Client{ID: "a", Name: "A", Public: true}, FederatedCredentials: []FederatedCredential{cred}},
+			errContains: `public client staticClients[0] (name "A", id "a") cannot have federatedCredentials`,
+		},
+		{
+			name:        "no subject",
+			client:      staticClient{Client: storage.Client{ID: "a", Name: "A"}, FederatedCredentials: with(func(c *FederatedCredential) { c.Subject = "" })},
+			errContains: `federatedCredentials[0] of client staticClients[0] (name "A", id "a"): subject is required`,
+		},
+		{
+			name:        "bad maxTokenAge",
+			client:      staticClient{Client: storage.Client{ID: "a", Name: "A"}, FederatedCredentials: with(func(c *FederatedCredential) { c.MaxTokenAge = "soon" })},
+			errContains: "maxTokenAge",
+		},
+		{
+			name:        "zero maxTokenAge",
+			client:      staticClient{Client: storage.Client{ID: "a", Name: "A"}, FederatedCredentials: with(func(c *FederatedCredential) { c.MaxTokenAge = "0s" })},
+			errContains: "maxTokenAge must be positive",
+		},
+		{
+			name:        "neither secret nor federated credentials",
+			client:      staticClient{Client: storage.Client{ID: "a", Name: "A"}},
+			errContains: "Secret, SecretEnv or federatedCredentials field is required",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			federated := make(map[string][]federation.Credential)
+			_, err := resolveStaticClients(slog.New(slog.DiscardHandler), []staticClient{tt.client}, make(map[string]grants.IDJAGPolicy), federated)
+			if tt.errContains != "" {
+				require.ErrorContains(t, err, tt.errContains)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, federated)
+		})
+	}
 }

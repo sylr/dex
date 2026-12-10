@@ -109,6 +109,10 @@ type Config struct {
 
 	// IDJAG enables issuing ID-JAGs through token exchange. Nil disables it.
 	IDJAG *grants.IDJAGConfig
+
+	// ClientAssertions verifies the client assertions of clients with
+	// federated credentials. Nil means no client accepts one.
+	ClientAssertions grants.ClientAssertionVerifier
 }
 
 // WebConfig holds the server's frontend templates and asset configuration.

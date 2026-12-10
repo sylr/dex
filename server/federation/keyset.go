@@ -474,7 +474,8 @@ func get(ctx context.Context, client *http.Client, rawURL string) ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("GET %s: invalid request", name)
 	}
-	req.Header.Set("Accept", "application/json")
+	// kube-apiserver serves its keys only as application/jwk-set+json.
+	req.Header.Set("Accept", "application/jwk-set+json, application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("GET %s: %s", name, failureKind(err))

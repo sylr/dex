@@ -303,6 +303,11 @@ func newIssuerServer(t *testing.T, signers ...*signer) *issuerServer {
 		})
 	})
 	mux.HandleFunc("/openid/v1/jwks", func(w http.ResponseWriter, r *http.Request) {
+		// Like kube-apiserver, serve the keys only as application/jwk-set+json.
+		if !strings.Contains(r.Header.Get("Accept"), "application/jwk-set+json") {
+			http.Error(w, "not acceptable", http.StatusNotAcceptable)
+			return
+		}
 		s.jwksFetchs.Add(1)
 		if f, ok := s.beforeKeys.Load().(func()); ok && f != nil {
 			f()

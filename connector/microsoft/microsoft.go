@@ -253,7 +253,10 @@ func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte,
 		return identity, fmt.Errorf("microsoft: failed to get token: %v", err)
 	}
 
-	client := oauth2Config.Client(ctx, token)
+	// The token source refreshes through tokenCtx, so a refresh during the
+	// Graph calls below authenticates like the exchange did.
+	tokenSource := oauth2.ReuseTokenSource(token, oauth2Config.TokenSource(tokenCtx, token))
+	client := oauth2.NewClient(ctx, tokenSource)
 
 	user, err := c.user(ctx, client)
 	if err != nil {
@@ -281,6 +284,11 @@ func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte,
 	}
 
 	if s.OfflineAccess {
+		// Keep the latest token: a refresh above may have rotated the
+		// refresh token.
+		if latest, err := tokenSource.Token(); err == nil {
+			token = latest
+		}
 		data := connectorData{
 			AccessToken:  token.AccessToken,
 			RefreshToken: token.RefreshToken,

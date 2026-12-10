@@ -74,14 +74,99 @@ func TestReadFile(t *testing.T) {
 }
 
 func TestNewHTTPClientArguments(t *testing.T) {
-	for _, tc := range []struct{ tokenURL, path string }{
-		{"https://idp.example.com/token", ""},
-		{"/token", "/var/run/token"},
-		{"://bad", "/var/run/token"},
+	for _, tc := range []struct {
+		tokenURL, path string
+		ok             bool
+	}{
+		{"https://idp.example.com/token", "/var/run/token", true},
+		{"HTTPS://idp.example.com/token?tenant=a", "/var/run/token", true},
+		{"http://localhost:5556/token", "/var/run/token", true},
+		{"http://127.0.0.1:5556/token", "/var/run/token", true},
+		{"http://[::1]:5556/token", "/var/run/token", true},
+		{"https://idp.example.com/token", "", false},
+		{"/token", "/var/run/token", false},
+		{"://bad", "/var/run/token", false},
+		{"http://idp.example.com/token", "/var/run/token", false},
+		{"http://localhost.example.com/token", "/var/run/token", false},
+		{"ftp://idp.example.com/token", "/var/run/token", false},
+		{"https://idp.example.com/token#frag", "/var/run/token", false},
 	} {
-		if _, err := NewHTTPClient(nil, tc.tokenURL, tc.path); err == nil {
+		_, err := NewHTTPClient(nil, tc.tokenURL, tc.path)
+		if tc.ok && err != nil {
+			t.Errorf("NewHTTPClient(nil, %q, %q): %v", tc.tokenURL, tc.path, err)
+		}
+		if !tc.ok && err == nil {
 			t.Errorf("NewHTTPClient(nil, %q, %q): want an error", tc.tokenURL, tc.path)
 		}
+	}
+}
+
+func TestExchangeOverTLS(t *testing.T) {
+	var got url.Values
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got, _ = url.ParseQuery(string(body))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"access_token":"at","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer srv.Close()
+
+	cfg := oauth2Config(srv)
+	client, err := NewHTTPClient(srv.Client(), cfg.Endpoint.TokenURL, writeAssertion(t, "jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+	if _, err := cfg.Exchange(ctx, "code"); err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if got.Get("client_assertion") != "jwt" {
+		t.Errorf("client_assertion = %q, want %q", got.Get("client_assertion"), "jwt")
+	}
+}
+
+func TestEchoedAssertionIsRedacted(t *testing.T) {
+	const assertion = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.c2lnbmF0dXJl"
+	for _, tc := range []struct {
+		name    string
+		respond func(w http.ResponseWriter, form url.Values)
+	}{
+		{"error_description", func(w http.ResponseWriter, form url.Values) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_client","error_description":"bad assertion `+form.Get("client_assertion")+`"}`)
+		}},
+		{"raw body", func(w http.ResponseWriter, form url.Values) {
+			w.WriteHeader(http.StatusBadGateway)
+			io.WriteString(w, "upstream rejected "+form.Encode())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+				return false
+			})
+			srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				form, _ := url.ParseQuery(string(body))
+				tc.respond(w, form)
+			})
+			cfg := oauth2Config(srv)
+			client, err := NewHTTPClient(srv.Client(), cfg.Endpoint.TokenURL, writeAssertion(t, assertion))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+			_, err = cfg.Exchange(ctx, "code")
+			if err == nil {
+				t.Fatal("Exchange succeeded")
+			}
+			if strings.Contains(err.Error(), assertion) {
+				t.Errorf("error carries the assertion: %v", err)
+			}
+			if !strings.Contains(err.Error(), redacted) {
+				t.Errorf("error does not show the redaction: %v", err)
+			}
+		})
 	}
 }
 
@@ -162,11 +247,29 @@ func TestOnlyTokenEndpointPostsAreChanged(t *testing.T) {
 	post("/token/other", "application/x-www-form-urlencoded")
 	post("/token", "application/json")
 	post("/userinfo", "application/x-www-form-urlencoded")
+	post("/token?tenant=other", "application/x-www-form-urlencoded")
+	post("/%74oken", "application/x-www-form-urlencoded")
 
 	for _, r := range *reqs {
 		if r.form.Has("client_assertion") {
 			t.Errorf("%s %s got an assertion", r.method, r.path)
 		}
+	}
+}
+
+func TestConfiguredQueryIsKept(t *testing.T) {
+	srv, reqs := newServer(t, nil)
+	client, err := NewHTTPClient(srv.Client(), srv.URL+"/token?tenant=a", writeAssertion(t, "jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Post(srv.URL+"/token?tenant=a", "application/x-www-form-urlencoded", strings.NewReader("grant_type=x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(*reqs) != 1 || (*reqs)[0].form.Get("client_assertion") != "jwt" {
+		t.Errorf("token request with the configured query did not get the assertion: %+v", *reqs)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,8 +37,12 @@ func ReadFile(path string) (string, error) {
 // from path to every form POST to tokenURL, removing any client_secret. Other
 // requests pass through unchanged.
 //
-// The returned client does not follow redirects: a 307 or 308 would send the
-// form body, and with it the assertion, to wherever the response points.
+// The assertion is a bearer credential, so tokenURL must use https; plain http
+// is only accepted for a loopback host, for local development. The returned
+// client does not follow redirects: a 307 or 308 would send the form body, and
+// with it the assertion, to wherever the response points. The assertion is
+// removed from the token endpoint's responses, so that an error that echoes the
+// request cannot carry it into logs.
 //
 // Give the client to golang.org/x/oauth2 through the oauth2.HTTPClient context
 // value, with the endpoint's AuthStyle set to oauth2.AuthStyleInParams so that
@@ -53,6 +58,15 @@ func NewHTTPClient(base *http.Client, tokenURL, path string) (*http.Client, erro
 	}
 	if u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("client assertion: token URL %q is not absolute", tokenURL)
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return nil, fmt.Errorf("client assertion: token URL %q has a fragment", tokenURL)
+	}
+	switch {
+	case strings.EqualFold(u.Scheme, "https"):
+	case strings.EqualFold(u.Scheme, "http") && isLoopback(u.Hostname()):
+	default:
+		return nil, fmt.Errorf("client assertion: token URL %q must use https", tokenURL)
 	}
 
 	var (
@@ -119,11 +133,41 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	out.ContentLength = int64(len(encoded))
 	out.Header.Set("Content-Length", strconv.Itoa(len(encoded)))
-	return t.base.RoundTrip(out)
+	resp, err := t.base.RoundTrip(out)
+	if err != nil {
+		return nil, err
+	}
+	return redact(resp, assertion)
+}
+
+// maxResponseSize bounds how much of a token response is read. golang.org/x/oauth2
+// reads no more than this either.
+const maxResponseSize = 1 << 20
+
+// redacted replaces the assertion in token endpoint responses.
+const redacted = "[client_assertion]"
+
+// redact removes assertion from the body of resp. golang.org/x/oauth2 puts the
+// body of an error response, or its error_description, in the error it returns,
+// and dex logs that error: a server or proxy that echoes the request would
+// otherwise write the assertion to the logs.
+func redact(resp *http.Response, assertion string) (*http.Response, error) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("client assertion: read token response: %w", err)
+	}
+	body = bytes.ReplaceAll(body, []byte(assertion), []byte(redacted))
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	return resp, nil
 }
 
 // isTokenRequest reports whether req is a form POST to the token endpoint. The
-// scheme and host are compared case-insensitively, the path exactly.
+// scheme and host are compared case-insensitively; the escaped path and the
+// query exactly, so that a differently encoded path or another query, which
+// may route elsewhere, does not match.
 func (t *transport) isTokenRequest(req *http.Request) bool {
 	if req.Method != http.MethodPost || req.URL == nil {
 		return false
@@ -134,5 +178,15 @@ func (t *transport) isTokenRequest(req *http.Request) bool {
 	}
 	return strings.EqualFold(req.URL.Scheme, t.tokenURL.Scheme) &&
 		strings.EqualFold(req.URL.Host, t.tokenURL.Host) &&
-		req.URL.Path == t.tokenURL.Path
+		req.URL.EscapedPath() == t.tokenURL.EscapedPath() &&
+		req.URL.RawQuery == t.tokenURL.RawQuery
+}
+
+// isLoopback reports whether host names the local machine.
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

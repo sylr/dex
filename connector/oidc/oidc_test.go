@@ -1354,6 +1354,24 @@ func TestClientAssertion(t *testing.T) {
 	}
 }
 
+// TestClientAssertionRequiresHTTPS verifies that the connector refuses to open
+// when the assertion would go to a token endpoint over plain HTTP.
+func TestClientAssertionRequiresHTTPS(t *testing.T) {
+	testServer, err := setupServer(map[string]interface{}{"sub": "subvalue"}, true)
+	require.NoError(t, err)
+	defer testServer.Close()
+
+	config := Config{
+		Issuer:          testServer.URL,
+		ClientID:        "clientID",
+		ClientAssertion: filepath.Join(t.TempDir(), "token"),
+		RedirectURI:     fmt.Sprintf("%s/callback", testServer.URL),
+	}
+	config.ProviderDiscoveryOverrides.TokenURL = "http://idp.example.com/token"
+	_, err = newConnector(config)
+	require.ErrorContains(t, err, "must use https")
+}
+
 func TestClientAssertionExclusiveWithSecret(t *testing.T) {
 	_, err := newConnector(Config{
 		Issuer:          "https://idp.example.com",

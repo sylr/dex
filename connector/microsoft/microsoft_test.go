@@ -340,6 +340,79 @@ func TestClientAssertionTokenExchange(t *testing.T) {
 	}
 }
 
+// TestClientAssertionRefreshDuringLogin verifies that when the access token
+// from the code exchange is already expired, the refresh the Graph client makes
+// during the login also authenticates with the assertion, and that the
+// connector data keeps the refreshed token.
+func TestClientAssertionRefreshDuringLogin(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "assertion.jwt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.WriteString("dummy-jwt-assertion")
+	file.Close()
+
+	type tokenRequest struct{ grantType, assertion, secret string }
+	var tokenRequests []tokenRequest
+	var graphAuthorization string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/testtenant/oauth2/v2.0/token":
+			body, _ := io.ReadAll(r.Body)
+			form, _ := url.ParseQuery(string(body))
+			tokenRequests = append(tokenRequests, tokenRequest{form.Get("grant_type"), form.Get("client_assertion"), form.Get("client_secret")})
+			w.Header().Set("Content-Type", "application/json")
+			if form.Get("grant_type") == "authorization_code" {
+				// Expires within oauth2's expiry delta: refreshed on first use.
+				w.Write([]byte(`{"access_token":"old","refresh_token":"rt1","token_type":"Bearer","expires_in":1}`))
+				return
+			}
+			w.Write([]byte(`{"access_token":"new","refresh_token":"rt2","token_type":"Bearer","expires_in":3600}`))
+		case "/v1.0/me":
+			graphAuthorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"id":"user-id","displayName":"Jane","userPrincipalName":"jane@example.com"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	conn := microsoftConnector{
+		apiURL:          ts.URL,
+		graphURL:        ts.URL,
+		redirectURI:     "https://test.com",
+		clientID:        clientID,
+		tenant:          "testtenant",
+		clientAssertion: file.Name(),
+		logger:          slog.New(slog.DiscardHandler),
+	}
+
+	req, _ := http.NewRequest("GET", ts.URL+"?code=code", nil)
+	identity, err := conn.HandleCallback(connector.Scopes{OfflineAccess: true}, nil, req)
+	if err != nil {
+		t.Fatalf("HandleCallback: %v", err)
+	}
+
+	want := []tokenRequest{
+		{"authorization_code", "dummy-jwt-assertion", ""},
+		{"refresh_token", "dummy-jwt-assertion", ""},
+	}
+	if !reflect.DeepEqual(tokenRequests, want) {
+		t.Errorf("token requests = %+v, want %+v", tokenRequests, want)
+	}
+	if graphAuthorization != "Bearer new" {
+		t.Errorf("Graph Authorization = %q, want %q", graphAuthorization, "Bearer new")
+	}
+	var data connectorData
+	if err := json.Unmarshal(identity.ConnectorData, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.AccessToken != "new" || data.RefreshToken != "rt2" {
+		t.Errorf("connector data keeps %q/%q, want the refreshed token new/rt2", data.AccessToken, data.RefreshToken)
+	}
+}
+
 func newTestServer(responses map[string]testResponse) *httptest.Server {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response, found := responses[r.RequestURI]

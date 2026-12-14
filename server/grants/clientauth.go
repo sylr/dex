@@ -185,6 +185,13 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 		return storage.Client{}, invalidClient
 	}
 
+	// A case-insensitive lookup can resolve an alias to an old database
+	// record shadowed by a static client. Every method requires the exact ID.
+	if client.ID != auth.ID {
+		logger.InfoContext(ctx, "client ID mismatch", "client_id_sha256", fingerprint(auth.ID))
+		return storage.Client{}, invalidClient
+	}
+
 	switch auth.Method {
 	case ClientAuthNone:
 		if client.Public && client.Secret == "" {
@@ -199,13 +206,6 @@ func AuthenticateClient(ctx context.Context, s storage.Storage, logger *slog.Log
 	case ClientAuthJWTAssertion:
 		if assertions == nil {
 			logger.InfoContext(ctx, "client assertions are not supported", "client_id", client.ID)
-			break
-		}
-		// A storage that matches IDs loosely, for example ignoring case,
-		// could return another client than the one whose credentials
-		// verify the assertion: they must be the same.
-		if client.ID != auth.ID {
-			logger.InfoContext(ctx, "client assertion for a client with another ID", "client_id", client.ID)
 			break
 		}
 		if err := assertions.VerifyClientAssertion(ctx, client.ID, auth.Assertion); err != nil {

@@ -448,6 +448,28 @@ func (h *Handler) completeDeviceAuthorization(r *http.Request) (string, *deviceF
 		return "", &deviceFlowError{status: http.StatusInternalServerError, message: "Failed to claim device code."}
 	}
 
+	// A failed exchange must leave the user able to authorize again with a
+	// new authorization code. A failed write may actually have committed,
+	// so never reopen a completed or consumed response.
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		err := h.Storage.UpdateDeviceToken(cleanup, deviceReq.DeviceCode, func(old storage.DeviceToken) (storage.DeviceToken, error) {
+			if old.Status != oauth2.DeviceTokenAuthorizing {
+				return old, storage.ErrNotFound
+			}
+			old.Status = oauth2.DeviceTokenPending
+			return old, nil
+		})
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			h.Logger.ErrorContext(cleanup, "failed to release device authorization", "err", err)
+		}
+	}()
+
 	// ExchangeAuthCode consumes the code (its atomic single-use gate) and returns
 	// what to issue; the tokens are minted here.
 	auth, withRefresh, err := grants.ExchangeAuthCode(ctx, h.Storage, h.Connectors, h.Logger, authCode, client)
@@ -479,5 +501,6 @@ func (h *Handler) completeDeviceAuthorization(r *http.Request) (string, *deviceF
 		return "", &deviceFlowError{status: http.StatusBadRequest, message: ""}
 	}
 
+	completed = true
 	return client.Name, nil
 }

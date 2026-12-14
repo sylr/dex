@@ -243,6 +243,7 @@ func TestHandleIntrospect(t *testing.T) {
 
 			req, _ := http.NewRequest("POST", u.String(), bytes.NewBufferString(data.Encode()))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.SetBasicAuth("test", "barfoo")
 
 			rr := httptest.NewRecorder()
 			s.ServeHTTP(rr, req)
@@ -259,6 +260,73 @@ func TestHandleIntrospect(t *testing.T) {
 	}
 }
 
+func TestIntrospectAuthorization(t *testing.T) {
+	ts, s := newTestServerWithSessions(t, nil)
+	defer ts.Close()
+	ctx := t.Context()
+	mockTestStorage(t, s.storage)
+	for _, client := range []storage.Client{
+		{ID: "api", Secret: "api-secret", TrustedPeers: []string{"test"}},
+		{ID: "other", Secret: "secret"},
+		{ID: "public", Public: true},
+	} {
+		require.NoError(t, s.storage.CreateClient(ctx, client))
+	}
+	access, _, err := s.issuer.SignAccessToken(ctx, tokens.Authorization{
+		Client: storage.Client{ID: "test"}, Claims: storage.Claims{UserID: "1"},
+		Scopes: []string{"openid", "audience:server:client_id:api"}, ConnectorID: "test",
+	})
+	require.NoError(t, err)
+	refresh, err := internal.Marshal(&internal.RefreshToken{RefreshId: "test", Token: "bar"})
+	require.NoError(t, err)
+
+	check := func(token, id, secret string, status int, active bool) {
+		t.Helper()
+		data := url.Values{"token": {token}}
+		req := httptest.NewRequest(http.MethodPost, s.issuerURL.JoinPath("token", "introspect").String(), bytes.NewBufferString(data.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if id != "" {
+			req.SetBasicAuth(id, secret)
+		}
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, req)
+		require.Equal(t, status, rr.Code)
+		require.Equal(t, "no-store", rr.Header().Get("Cache-Control"))
+		if status == http.StatusUnauthorized {
+			require.NotEmpty(t, rr.Header().Get("WWW-Authenticate"))
+			require.NotContains(t, rr.Body.String(), "active")
+		} else if !active {
+			require.JSONEq(t, `{"active":false}`, rr.Body.String())
+		} else {
+			var response struct{ Active bool }
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+			require.True(t, response.Active)
+		}
+	}
+	for _, token := range []string{access, refresh} {
+		check(token, "", "", http.StatusUnauthorized, false)
+		check(token, "public", "", http.StatusUnauthorized, false)
+		check(token, "test", "wrong", http.StatusUnauthorized, false)
+		check(token, "other", "secret", http.StatusOK, false)
+		check(token, "test", "barfoo", http.StatusOK, true)
+	}
+	check(access, "api", "api-secret", http.StatusOK, true)
+	check(refresh, "api", "api-secret", http.StatusOK, false)
+
+	require.NoError(t, s.storage.UpdateClient(ctx, "test", func(c storage.Client) (storage.Client, error) {
+		c.RefreshTokenLifetime = storage.RefreshTokenLifetimeSession
+		return c, nil
+	}))
+	newTestAuthSession(t, s, "1", "test", "sid")
+	require.NoError(t, s.storage.UpdateOfflineSessions(ctx, "1", "test", func(o storage.OfflineSessions) (storage.OfflineSessions, error) {
+		o.Refresh["test"].SessionID = "sid"
+		return o, nil
+	}))
+	check(refresh, "test", "barfoo", http.StatusOK, true)
+	require.NoError(t, s.storage.DeleteAuthSession(ctx, "sid"))
+	check(refresh, "test", "barfoo", http.StatusOK, false)
+}
+
 func TestHandleIntrospectAccessTokenDeletedClient(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now
@@ -269,6 +337,7 @@ func TestHandleIntrospectAccessTokenDeletedClient(t *testing.T) {
 	defer httpServer.Close()
 
 	mockTestStorage(t, s.storage)
+	require.NoError(t, s.storage.CreateClient(ctx, storage.Client{ID: "api", Secret: "api-secret", TrustedPeers: []string{"test"}}))
 
 	accessToken, _, err := s.issuer.SignIDToken(ctx, tokens.Authorization{
 		Client: storage.Client{ID: "test"},
@@ -277,7 +346,7 @@ func TestHandleIntrospectAccessTokenDeletedClient(t *testing.T) {
 			Username: "jane",
 			Email:    "jane.doe@example.com",
 		},
-		Scopes:      []string{"openid", "email", "profile"},
+		Scopes:      []string{"openid", "email", "profile", "audience:server:client_id:api"},
 		ConnectorID: "test",
 	}, "", "")
 	require.NoError(t, err)
@@ -295,6 +364,7 @@ func TestHandleIntrospectAccessTokenDeletedClient(t *testing.T) {
 
 	req, _ := http.NewRequest("POST", u.String(), bytes.NewBufferString(data.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("api", "api-secret")
 
 	rr := httptest.NewRecorder()
 	s.ServeHTTP(rr, req)
@@ -321,6 +391,7 @@ func TestHandleIntrospectRefreshTokenWithoutAbsoluteLifetime(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, s.issuerURL.JoinPath("token", "introspect").String(), bytes.NewBufferString(data.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("test", "barfoo")
 
 	rr := httptest.NewRecorder()
 	s.ServeHTTP(rr, req)
@@ -375,6 +446,7 @@ func TestHandleIntrospectTypedAccessToken(t *testing.T) {
 
 	req, _ := http.NewRequest("POST", u.String(), bytes.NewBufferString(data.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("test", "barfoo")
 
 	rr := httptest.NewRecorder()
 	s.ServeHTTP(rr, req)

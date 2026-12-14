@@ -17,6 +17,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/dexidp/dex/connector"
+	"github.com/dexidp/dex/pkg/clientassertion"
 	groups_pkg "github.com/dexidp/dex/pkg/groups"
 	"github.com/dexidp/dex/pkg/httpclient"
 )
@@ -46,6 +47,17 @@ type Config struct {
 	ClientID     string `json:"clientID"`
 	ClientSecret string `json:"clientSecret"`
 	RedirectURI  string `json:"redirectURI"`
+
+	// ClientAssertion is the path of a file holding a JWT that authenticates
+	// dex to the provider's token endpoint in place of clientSecret, sent as a
+	// client_assertion (RFC 7523), for example a Kubernetes projected service
+	// account token. The token is cached and the file read again before the
+	// kubelet would replace it, at least every 10 minutes, so a token the
+	// platform rotates in place keeps working. The same token is sent with
+	// several requests: the provider must accept it more than once. The issuer,
+	// discovery and the token endpoint must use verified https, and
+	// insecureSkipVerify is refused. Exclusive with clientSecret.
+	ClientAssertion string `json:"clientAssertion"`
 
 	// The section to override options discovered automatically from
 	// the providers' discovery URL (.well-known/openid-configuration).
@@ -293,6 +305,10 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		return nil, fmt.Errorf("support for the Hosted domains option had been deprecated and removed, consider switching to the Google connector")
 	}
 
+	if c.ClientAssertion != "" && c.ClientSecret != "" {
+		return nil, errors.New("oidc: clientSecret and clientAssertion are exclusive")
+	}
+
 	if len(c.AllowedGroups) > 0 && !c.InsecureEnableGroups {
 		logger.Warn("allowedGroups is set without insecureEnableGroups: group membership will be checked, but groups will not be included in the identity", "connector_id", id)
 	}
@@ -302,8 +318,31 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		return nil, err
 	}
 
+	// Discovery decides where the assertion goes: with one, it must be as
+	// trustworthy as the token request itself.
+	discoveryClient := httpClient
+	if c.ClientAssertion != "" {
+		if c.InsecureSkipVerify {
+			return nil, errors.New("oidc: insecureSkipVerify cannot be used with clientAssertion")
+		}
+		if err := clientassertion.RequireSecureURL(c.Issuer); err != nil {
+			return nil, fmt.Errorf("oidc: issuer, with clientAssertion: %v", err)
+		}
+		client := *httpClient
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := clientassertion.RequireSecureURL(req.URL.String()); err != nil {
+				return fmt.Errorf("discovery redirect, with clientAssertion: %v", err)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		discoveryClient = &client
+	}
+
 	bgctx, cancel := context.WithCancel(context.Background())
-	ctx := context.WithValue(bgctx, oauth2.HTTPClient, httpClient)
+	ctx := context.WithValue(bgctx, oauth2.HTTPClient, discoveryClient)
 	if c.IssuerAlias != "" {
 		ctx = oidc.InsecureIssuerURLContext(ctx, c.IssuerAlias)
 	}
@@ -325,6 +364,19 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		}
 	} else if knownBrokenAuthHeaderProvider(c.Issuer) {
 		endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}
+
+	// Token requests go through tokenClient. With a client assertion it adds
+	// the assertion, which travels in the form, so no Authorization header may
+	// be sent.
+	tokenClient := httpClient
+	if c.ClientAssertion != "" {
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
+		tokenClient, err = clientassertion.NewHTTPClient(httpClient, endpoint.TokenURL, c.ClientAssertion)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("oidc: %v", err)
+		}
 	}
 
 	scopes := []string{oidc.ScopeOpenID}
@@ -413,6 +465,7 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		logger:                    logger.With(slog.Group("connector", "type", "oidc", "id", id)),
 		cancel:                    cancel,
 		httpClient:                httpClient,
+		tokenClient:               tokenClient,
 		insecureSkipEmailVerified: c.InsecureSkipEmailVerified,
 		insecureEnableGroups:      c.InsecureEnableGroups,
 		allowedGroups:             c.AllowedGroups,
@@ -450,6 +503,7 @@ type oidcConnector struct {
 	cancel                    context.CancelFunc
 	logger                    *slog.Logger
 	httpClient                *http.Client
+	tokenClient               *http.Client // for token endpoint requests only
 	insecureSkipEmailVerified bool
 	insecureEnableGroups      bool
 	allowedGroups             []string
@@ -552,7 +606,8 @@ func (c *oidcConnector) HandleCallback(s connector.Scopes, connData []byte, r *h
 		opts = append(opts, oauth2.VerifierOption(data.CodeChallenge))
 	}
 
-	token, err := c.oauth2Config.Exchange(ctx, q.Get("code"), opts...)
+	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, c.tokenClient)
+	token, err := c.oauth2Config.Exchange(tokenCtx, q.Get("code"), opts...)
 	if err != nil {
 		return identity, fmt.Errorf("oidc: failed to get token: %v", err)
 	}
@@ -573,7 +628,8 @@ func (c *oidcConnector) Refresh(ctx context.Context, s connector.Scopes, identit
 		RefreshToken: string(cd.RefreshToken),
 		Expiry:       time.Now().Add(-time.Hour),
 	}
-	token, err := c.oauth2Config.TokenSource(ctx, t).Token()
+	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, c.tokenClient)
+	token, err := c.oauth2Config.TokenSource(tokenCtx, t).Token()
 	if err != nil {
 		return identity, fmt.Errorf("oidc: failed to get refresh token: %w", err)
 	}

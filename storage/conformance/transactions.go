@@ -36,7 +36,46 @@ func RunTransactionTests(t *testing.T, newStorage func(t *testing.T) storage.Sto
 func RunConcurrencyTests(t *testing.T, newStorage func(t *testing.T) storage.Storage) {
 	runTests(t, newStorage, []subTest{
 		{"RefreshTokenParallelUpdate", testRefreshTokenParallelUpdate},
+		{"DeviceTokenSingleUse", testDeviceTokenSingleUse},
 	})
+}
+
+func testDeviceTokenSingleUse(t *testing.T, s storage.Storage) {
+	ctx := t.Context()
+	key := storage.DeviceTokenKey("client", storage.NewDeviceCode())
+	require.NoError(t, s.CreateDeviceToken(ctx, storage.DeviceToken{
+		DeviceCode: key, Status: "complete", Token: "response",
+		Expiry: neverExpire, LastRequestTime: time.Now(),
+	}))
+
+	const workers = 8
+	start := make(chan struct{})
+	results := make(chan error, workers)
+	for range workers {
+		go func() {
+			<-start
+			results <- s.UpdateDeviceToken(ctx, key, func(old storage.DeviceToken) (storage.DeviceToken, error) {
+				if old.Status != "complete" || old.Token != "response" {
+					return old, storage.ErrNotFound
+				}
+				old.Status = "consumed"
+				old.Token = ""
+				return old, nil
+			})
+		}()
+	}
+	close(start)
+	successes := 0
+	for range workers {
+		if <-results == nil {
+			successes++
+		}
+	}
+	require.Equal(t, 1, successes)
+	token, err := s.GetDeviceToken(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, token.Token)
+	require.Equal(t, "consumed", token.Status)
 }
 
 func testClientConcurrentUpdate(t *testing.T, s storage.Storage) {

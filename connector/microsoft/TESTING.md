@@ -417,6 +417,6 @@ rm -f var/dex.db var/dex-assertion.db var/dex-k8s.db
 ## Notes
 
 - JWTs generated with the script are valid for 1 hour
-- Dex reads the assertion file on each authentication request, so you can update it without restarting Dex
+- Dex caches the assertion and reads the file again once the token has lived 80% of its lifetime, at least every 10 minutes, and after Microsoft refuses it, so you can update it without restarting Dex; a token that has expired is not sent
 - For production use with Kubernetes, the token is automatically rotated by the kubelet
 - Client assertions are recommended over client secrets for improved security (no secrets to store)

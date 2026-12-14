@@ -56,9 +56,10 @@ func (d *Database) UpdateDeviceToken(ctx context.Context, deviceCode string, upd
 		return rollback(tx, "update device token updating: %w", err)
 	}
 
-	_, err = tx.DeviceToken.Update().
-		Where(devicetoken.DeviceCode(newToken.DeviceCode)).
-		SetDeviceCode(newToken.DeviceCode).
+	// Guard status transitions even at transaction isolation levels that
+	// allow two readers to observe the same completed response.
+	n, err := tx.DeviceToken.Update().
+		Where(devicetoken.DeviceCode(deviceCode), devicetoken.Status(token.Status)).
 		SetToken([]byte(newToken.Token)).
 		SetPollInterval(newToken.PollIntervalSeconds).
 		// Save utc time into database because ent doesn't support comparing dates with different timezones
@@ -72,6 +73,9 @@ func (d *Database) UpdateDeviceToken(ctx context.Context, deviceCode string, upd
 		return rollback(tx, "update device token uploading: %w", err)
 	}
 
+	if newToken.Status != token.Status && n != 1 {
+		return rollback(tx, "device token changed: %w", storage.ErrNotFound)
+	}
 	if err = tx.Commit(); err != nil {
 		return rollback(tx, "update device token commit: %w", err)
 	}

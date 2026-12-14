@@ -43,6 +43,7 @@ import (
 	"github.com/dexidp/dex/server/apiserver"
 	"github.com/dexidp/dex/server/authflow"
 	"github.com/dexidp/dex/server/connectors"
+	"github.com/dexidp/dex/server/federation"
 	"github.com/dexidp/dex/server/grants"
 	"github.com/dexidp/dex/server/mfa"
 	"github.com/dexidp/dex/server/session"
@@ -223,40 +224,11 @@ func runServe(options serveOptions) error {
 	logger.Info("config storage", "storage_type", c.Storage.Type)
 
 	idJAGPolicies := make(map[string]grants.IDJAGPolicy)
+	federated := make(map[string]federation.Client)
 	if len(c.StaticClients) > 0 {
-		clients := make([]storage.Client, len(c.StaticClients))
-		for i, sc := range c.StaticClients {
-			client := sc.Client
-			if client.Name == "" {
-				return fmt.Errorf("invalid config: Name field is required for a client")
-			}
-			if client.ID == "" && client.IDEnv == "" {
-				return fmt.Errorf("invalid config: ID or IDEnv field is required for a client")
-			}
-			if client.IDEnv != "" {
-				if client.ID != "" {
-					return fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %q", client.ID)
-				}
-				client.ID = os.Getenv(client.IDEnv)
-			}
-			if client.Secret == "" && client.SecretEnv == "" && !client.Public {
-				return fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %q", client.ID)
-			}
-			if client.SecretEnv != "" {
-				if client.Secret != "" {
-					return fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %q", client.ID)
-				}
-				client.Secret = os.Getenv(client.SecretEnv)
-			}
-			if sc.IDJAGPolicy != nil {
-				idJAGPolicies[client.ID] = grants.IDJAGPolicy{
-					AllowedAudiences:  sc.IDJAGPolicy.AllowedAudiences,
-					AllowedScopes:     sc.IDJAGPolicy.AllowedScopes,
-					AudienceClientIDs: sc.IDJAGPolicy.AudienceClientIDs,
-				}
-			}
-			logger.Info("config static client", "client_name", client.Name)
-			clients[i] = client
+		clients, err := resolveStaticClients(logger, c.StaticClients, idJAGPolicies, federated)
+		if err != nil {
+			return err
 		}
 		s = storage.WithStaticClients(s, clients)
 	}
@@ -424,6 +396,14 @@ func runServe(options serveOptions) error {
 		}
 		logger.Info("config device requests", "valid_for", deviceRequests)
 		serverConfig.DeviceRequestsValidFor = deviceRequests
+	}
+	if len(federated) > 0 {
+		verifier, err := federation.New(federation.Config{Audience: c.Issuer, Clients: federated, Logger: logger, Now: now})
+		if err != nil {
+			return fmt.Errorf("invalid config: %v", err)
+		}
+		logger.Info("config federated clients", "count", len(federated))
+		serverConfig.ClientAssertions = verifier
 	}
 	if c.OAuth2.TokenExchange.idJAGEnabled() {
 		serverConfig.IDJAG = &grants.IDJAGConfig{Policies: idJAGPolicies}
@@ -978,4 +958,98 @@ func buildMFAProviders(authenticators []MFAAuthenticator, issuerURL string, logg
 		}
 	}
 	return providers
+}
+
+// resolveStaticClients resolves the idEnv and secretEnv fields of the static
+// clients, then validates the resolved values. Validating before resolving
+// would accept an unset variable and leave a confidential client with an empty
+// secret, which then authenticates with no secret at all. It records each ID-JAG
+// policy in idJAGPolicies, keyed by the resolved client ID.
+//
+// Errors identify a client by its position, name and either its literal id or
+// its idEnv variable name, never by a value read from the environment.
+func resolveStaticClients(logger *slog.Logger, staticClients []staticClient, idJAGPolicies map[string]grants.IDJAGPolicy, federated map[string]federation.Client) ([]storage.Client, error) {
+	clients := make([]storage.Client, len(staticClients))
+	seen := make(map[string]int, len(staticClients))
+	for i, sc := range staticClients {
+		client := sc.Client
+		desc := describeStaticClient(i, sc.Client)
+		if client.Name == "" {
+			return nil, fmt.Errorf("invalid config: Name field is required for client %s", desc)
+		}
+		if client.ID == "" && client.IDEnv == "" {
+			return nil, fmt.Errorf("invalid config: ID or IDEnv field is required for client %s", desc)
+		}
+		if client.IDEnv != "" {
+			if client.ID != "" {
+				return nil, fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %s", desc)
+			}
+			client.ID = os.Getenv(client.IDEnv)
+			if client.ID == "" {
+				return nil, fmt.Errorf("invalid config: IDEnv of client %s is unset or empty", desc)
+			}
+		}
+		if j, ok := seen[client.ID]; ok {
+			return nil, fmt.Errorf("invalid config: clients %s and %s have the same ID",
+				describeStaticClient(j, staticClients[j].Client), desc)
+		}
+		seen[client.ID] = i
+
+		if client.SecretEnv != "" {
+			if client.Secret != "" {
+				return nil, fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %s", desc)
+			}
+			client.Secret = os.Getenv(client.SecretEnv)
+			// Also for public clients: an operator who set secretEnv expects
+			// the secret to be checked, so an unset variable must not drop it.
+			if client.Secret == "" {
+				return nil, fmt.Errorf("invalid config: SecretEnv %q of client %s is unset or empty", client.SecretEnv, desc)
+			}
+		}
+		if len(sc.FederatedCredentials) > 0 {
+			if client.Public {
+				return nil, fmt.Errorf("invalid config: public client %s cannot have federatedCredentials", desc)
+			}
+			creds := make([]federation.Credential, len(sc.FederatedCredentials))
+			for j, fc := range sc.FederatedCredentials {
+				cred, err := fc.credential()
+				if err != nil {
+					return nil, fmt.Errorf("invalid config: federatedCredentials[%d] of client %s: %v", j, desc, err)
+				}
+				creds[j] = cred
+			}
+			federated[client.ID] = federation.Client{Label: desc, Credentials: creds}
+		} else if client.Secret == "" && !client.Public {
+			return nil, fmt.Errorf("invalid config: Secret, SecretEnv or federatedCredentials field is required for client %s", desc)
+		}
+		if sc.IDJAGPolicy != nil {
+			idJAGPolicies[client.ID] = grants.IDJAGPolicy{
+				AllowedAudiences:  sc.IDJAGPolicy.AllowedAudiences,
+				AllowedScopes:     sc.IDJAGPolicy.AllowedScopes,
+				AudienceClientIDs: sc.IDJAGPolicy.AudienceClientIDs,
+			}
+		}
+		logger.Info("config static client", "client_name", client.Name)
+		clients[i] = client
+	}
+	return clients, nil
+}
+
+// describeStaticClient identifies a static client from its unresolved config,
+// e.g. `staticClients[2] (name "app", idEnv "APP_ID")`.
+func describeStaticClient(i int, c storage.Client) string {
+	parts := make([]string, 0, 2)
+	if c.Name != "" {
+		parts = append(parts, fmt.Sprintf("name %q", c.Name))
+	}
+	if c.ID != "" {
+		parts = append(parts, fmt.Sprintf("id %q", c.ID))
+	}
+	if c.IDEnv != "" {
+		parts = append(parts, fmt.Sprintf("idEnv %q", c.IDEnv))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("staticClients[%d]", i)
+	}
+	return fmt.Sprintf("staticClients[%d] (%s)", i, strings.Join(parts, ", "))
 }

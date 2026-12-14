@@ -19,7 +19,15 @@ type Error struct {
 	// RetryAfter, if set, is sent in the Retry-After header, rounded down to
 	// whole seconds.
 	RetryAfter time.Duration
+	// WWWAuthenticate, if set, is sent in the WWW-Authenticate header: a
+	// client that failed to authenticate with an Authorization header must
+	// get the scheme's challenge (RFC 6749 §5.2).
+	WWWAuthenticate string
 }
+
+// BasicChallenge is the WWW-Authenticate challenge for HTTP Basic
+// authentication of a client.
+const BasicChallenge = `Basic realm="dex"`
 
 func (e *Error) Error() string {
 	if e.Description == "" {
@@ -58,4 +66,15 @@ func WriteError(w http.ResponseWriter, typ, description string, statusCode int) 
 	w.WriteHeader(statusCode)
 	w.Write(body)
 	return nil
+}
+
+// Write sends the OAuth error, including any challenge and retry interval.
+func (oerr *Error) Write(logger *slog.Logger, w http.ResponseWriter) {
+	if oerr.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(oerr.RetryAfter.Seconds())))
+	}
+	if oerr.WWWAuthenticate != "" {
+		w.Header().Set("WWW-Authenticate", oerr.WWWAuthenticate)
+	}
+	WriteErrorResponse(logger, w, oerr.Type, oerr.Description, oerr.Status)
 }

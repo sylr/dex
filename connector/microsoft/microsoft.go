@@ -10,8 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +17,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/dexidp/dex/connector"
+	"github.com/dexidp/dex/pkg/clientassertion"
 	groups_pkg "github.com/dexidp/dex/pkg/groups"
 )
 
@@ -128,6 +127,14 @@ func (c *Config) Open(id string, logger *slog.Logger) (connector.Connector, erro
 		return nil, fmt.Errorf("invalid groupNameFormat: %s", m.groupNameFormat)
 	}
 
+	if m.clientAssertion != "" {
+		// The token URL does not depend on the scopes.
+		tokenURL := m.oauth2Config(connector.Scopes{}).Endpoint.TokenURL
+		var err error
+		if m.tokenClient, err = clientassertion.NewHTTPClient(nil, tokenURL, m.clientAssertion); err != nil {
+			return nil, fmt.Errorf("microsoft: %v", err)
+		}
+	}
 	return &m, nil
 }
 
@@ -149,6 +156,7 @@ type microsoftConnector struct {
 	clientID               string
 	clientSecret           string
 	clientAssertion        string
+	tokenClient            *http.Client // token endpoint client with the assertion
 	tenant                 string
 	onlySecurityGroups     bool
 	groupNameFormat        GroupNameFormat
@@ -222,44 +230,17 @@ func (c *microsoftConnector) LoginURL(scopes connector.Scopes, callbackURL, stat
 	return c.oauth2Config(scopes).AuthCodeURL(state, options...), nil, nil
 }
 
-// assertionTransport is an http.RoundTripper that intercepts token endpoint requests
-// and injects client_assertion parameters for refresh token flow.
-// Note: For initial token exchange, we use oauth2.SetAuthURLParam instead.
-type assertionTransport struct {
-	assertion string
-	tokenURL  string
-	base      http.RoundTripper
-}
-
-func (t *assertionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Only modify requests to the token endpoint
-	if req.URL.String() != t.tokenURL {
-		return t.base.RoundTrip(req)
+// tokenContext returns the context for requests to the token endpoint. With a
+// client assertion, its HTTP client, built by Open and kept because it caches
+// the assertion, adds the assertion to those requests.
+func (c *microsoftConnector) tokenContext(ctx context.Context) (context.Context, error) {
+	if c.clientAssertion == "" {
+		return ctx, nil
 	}
-
-	// Read the original request body
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read request body: %v", err)
+	if c.tokenClient == nil {
+		return nil, errors.New("microsoft: client assertion configured on a connector not built by Open")
 	}
-	req.Body.Close()
-
-	// Parse the form data
-	values, err := url.ParseQuery(string(body))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse request body: %v", err)
-	}
-
-	// Add client_assertion parameters (no need to delete client_secret since it's not set)
-	values.Set("client_assertion", t.assertion)
-	values.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
-
-	// Create new request with modified body
-	newBody := strings.NewReader(values.Encode())
-	req.Body = io.NopCloser(newBody)
-	req.ContentLength = int64(len(values.Encode()))
-
-	return t.base.RoundTrip(req)
+	return context.WithValue(ctx, oauth2.HTTPClient, c.tokenClient), nil
 }
 
 func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte, r *http.Request) (identity connector.Identity, err error) {
@@ -272,30 +253,19 @@ func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte,
 
 	ctx := r.Context()
 
-	// If using client assertion, wrap the HTTP client with a custom transport
-	if c.clientAssertion != "" {
-		assertionBytes, err := os.ReadFile(c.clientAssertion)
-		if err != nil {
-			return identity, fmt.Errorf("microsoft: failed to read client assertion: %v", err)
-		}
-
-		// Create HTTP client with custom transport that injects client_assertion
-		httpClient := &http.Client{
-			Transport: &assertionTransport{
-				assertion: strings.TrimSpace(string(assertionBytes)),
-				tokenURL:  oauth2Config.Endpoint.TokenURL,
-				base:      http.DefaultTransport,
-			},
-		}
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+	tokenCtx, err := c.tokenContext(ctx)
+	if err != nil {
+		return identity, err
 	}
-
-	token, err := oauth2Config.Exchange(ctx, q.Get("code"))
+	token, err := oauth2Config.Exchange(tokenCtx, q.Get("code"))
 	if err != nil {
 		return identity, fmt.Errorf("microsoft: failed to get token: %v", err)
 	}
 
-	client := oauth2Config.Client(ctx, token)
+	// The token source refreshes through tokenCtx, so a refresh during the
+	// Graph calls below authenticates like the exchange did.
+	tokenSource := oauth2.ReuseTokenSource(token, oauth2Config.TokenSource(tokenCtx, token))
+	client := oauth2.NewClient(ctx, tokenSource)
 
 	user, err := c.user(ctx, client)
 	if err != nil {
@@ -323,6 +293,11 @@ func (c *microsoftConnector) HandleCallback(s connector.Scopes, connData []byte,
 	}
 
 	if s.OfflineAccess {
+		// Keep the latest token: a refresh above may have rotated the
+		// refresh token.
+		if latest, err := tokenSource.Token(); err == nil {
+			token = latest
+		}
 		data := connectorData{
 			AccessToken:  token.AccessToken,
 			RefreshToken: token.RefreshToken,
@@ -380,26 +355,14 @@ func (c *microsoftConnector) Refresh(ctx context.Context, s connector.Scopes, id
 		Expiry:       data.Expiry,
 	}
 
-	// If using client assertion, wrap the HTTP client with a custom transport
-	if c.clientAssertion != "" {
-		assertionBytes, err := os.ReadFile(c.clientAssertion)
-		if err != nil {
-			return identity, fmt.Errorf("microsoft: failed to read client assertion: %v", err)
-		}
-
-		oauth2Config := c.oauth2Config(s)
-		httpClient := &http.Client{
-			Transport: &assertionTransport{
-				assertion: strings.TrimSpace(string(assertionBytes)),
-				tokenURL:  oauth2Config.Endpoint.TokenURL,
-				base:      http.DefaultTransport,
-			},
-		}
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+	oauth2Config := c.oauth2Config(s)
+	tokenCtx, err := c.tokenContext(ctx)
+	if err != nil {
+		return identity, err
 	}
 
 	client := oauth2.NewClient(ctx, &notifyRefreshTokenSource{
-		new: c.oauth2Config(s).TokenSource(ctx, tok),
+		new: oauth2Config.TokenSource(tokenCtx, tok),
 		t:   tok,
 		f: func(tok *oauth2.Token) error {
 			data := connectorData{

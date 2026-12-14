@@ -306,6 +306,61 @@ additionalFeatures: [
 	}
 }
 
+func TestUnmarshalConfigFederatedCredentials(t *testing.T) {
+	rawConfig := []byte(`
+staticClients:
+- id: reporting
+  name: Reporting
+  federatedCredentials:
+  - issuer: https://kubernetes.default.svc.cluster.local
+    subject: system:serviceaccount:apps:reporting
+    serviceAccountUID: 6f1c2b8e
+    jwksFile: /etc/dex/cluster-a-jwks.json
+    maxTokenAge: 2h
+`)
+	var c Config
+	require.NoError(t, yaml.Unmarshal(rawConfig, &c))
+	require.Equal(t, []FederatedCredential{{
+		Issuer:            "https://kubernetes.default.svc.cluster.local",
+		Subject:           "system:serviceaccount:apps:reporting",
+		ServiceAccountUID: "6f1c2b8e",
+		JWKSFile:          "/etc/dex/cluster-a-jwks.json",
+		MaxTokenAge:       "2h",
+	}}, c.StaticClients[0].FederatedCredentials)
+
+	// A misspelled field is an error even when the config allows unknown
+	// fields: here, dex would otherwise trust the keys discovery finds.
+	misspelled := []byte(`
+staticClients:
+- id: reporting
+  name: Reporting
+  federatedCredentials:
+  - issuer: https://kubernetes.default.svc.cluster.local
+    subject: system:serviceaccount:apps:reporting
+    jwskFile: /etc/dex/cluster-a-jwks.json
+`)
+	require.ErrorContains(t, yaml.Unmarshal(misspelled, &Config{}), `unknown field "jwskFile"`)
+
+	// Through the loader dex uses: a key with no value is null in YAML, and
+	// would select discovery or drop the UID check as if it were omitted.
+	for _, field := range []string{"jwksFile:", "serviceAccountUID: null", `jwksURL: ""`} {
+		t.Run(field, func(t *testing.T) {
+			raw := []byte(`
+staticClients:
+- id: reporting
+  name: Reporting
+  federatedCredentials:
+  - issuer: https://kubernetes.default.svc.cluster.local
+    subject: system:serviceaccount:apps:reporting
+    ` + field + `
+`)
+			jsonData, err := yaml.YAMLToJSON(raw)
+			require.NoError(t, err)
+			require.ErrorContains(t, configUnmarshaller(jsonData, &Config{}), "has no value")
+		})
+	}
+}
+
 func TestUnmarshalConfigIDJAG(t *testing.T) {
 	rawConfig := []byte(`
 oauth2:

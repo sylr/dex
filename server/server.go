@@ -280,6 +280,7 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 			SupportedGrantTypes: rc.grantTypes,
 			IDJAG:               c.IDJAG,
 			IDJAGMetrics:        idJAGMetrics(c),
+			ClientAssertions:    c.ClientAssertions,
 		},
 		&userinfo.Handler{
 			Issuer: s.issuerURL.String(),
@@ -287,12 +288,13 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 			Logger: s.logger,
 		},
 		&introspection.Handler{
-			Issuer:        s.issuerURL.String(),
-			Signer:        c.Signer,
-			Storage:       s.storage,
-			Logger:        s.logger,
-			RefreshPolicy: c.RefreshTokenPolicy,
-			Sessions:      sessions,
+			ClientAssertions: c.ClientAssertions,
+			Issuer:           s.issuerURL.String(),
+			Signer:           c.Signer,
+			Storage:          s.storage,
+			Logger:           s.logger,
+			RefreshPolicy:    c.RefreshTokenPolicy,
+			Sessions:         sessions,
 		},
 		&device.Handler{
 			IssuerURL:        s.issuerURL,

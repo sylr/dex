@@ -1595,6 +1595,7 @@ func TestOAuth2DeviceFlow(t *testing.T) {
 				v := url.Values{}
 				v.Add("grant_type", oauth2.GrantTypeDeviceCode)
 				v.Add("device_code", deviceCode.DeviceCode)
+				v.Add("client_id", clientID)
 				resp, err = http.PostForm(tokenURL.String(), v)
 				if err != nil {
 					t.Errorf("Could not request device token: %v", err)

@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -23,11 +22,12 @@ import (
 // Request is the parsed token-endpoint request. Every field the grants read is
 // parsed once, here, so a grant never reaches into the raw form.
 type Request struct {
-	ClientID     string
-	ClientSecret string
-	Scopes       []string
-	Nonce        string
-	ConnectorID  string
+	// ClientAuth is the client authentication the request carries. Once the
+	// handler has authenticated the client, its Method is how it did.
+	ClientAuth  ClientAuth
+	Scopes      []string
+	Nonce       string
+	ConnectorID string
 
 	// authorization_code
 	Code         string
@@ -58,7 +58,7 @@ type Request struct {
 }
 
 // parseRequest reads the whole token request form once. Client credentials come
-// from the Authorization header when present, otherwise from the form.
+// from the Authorization header or the form, see ClientCredentials.
 func parseRequest(r *http.Request) (*Request, *oauth2.Error) {
 	if err := r.ParseForm(); err != nil {
 		return nil, &oauth2.Error{Type: oauth2.InvalidRequest, Status: http.StatusBadRequest}
@@ -83,7 +83,7 @@ func parseRequest(r *http.Request) (*Request, *oauth2.Error) {
 	}
 
 	var oerr *oauth2.Error
-	if req.ClientID, req.ClientSecret, oerr = ClientCredentials(r, r.PostForm); oerr != nil {
+	if req.ClientAuth, oerr = ClientCredentials(r, r.PostForm); oerr != nil {
 		return nil, oerr
 	}
 
@@ -158,6 +158,9 @@ type Handler struct {
 	SupportedGrantTypes []string
 	IDJAG               *IDJAGConfig
 	IDJAGMetrics        *IDJAGMetrics
+	// ClientAssertions verifies client assertions; nil when no client
+	// accepts one.
+	ClientAssertions ClientAssertionVerifier
 
 	grants map[string]Grant
 }
@@ -231,6 +234,16 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, grantType str
 		if !ok {
 			return true
 		}
+	} else if req.ClientAuth.Method == ClientAuthJWTAssertion {
+		// The grant does not authenticate the client: say so rather than
+		// ignore an assertion the client expects to be checked.
+		h.writeError(w, r, &oauth2.Error{
+			Type:            oauth2.InvalidClient,
+			Description:     "Client assertions are not accepted for this grant.",
+			Status:          http.StatusUnauthorized,
+			WWWAuthenticate: oauth2.BasicChallenge,
+		})
+		return true
 	}
 
 	// 2. Validate the requested scopes.
@@ -340,7 +353,7 @@ func (h *Handler) resolveConnector(ctx context.Context, connID string, client st
 // authenticateClient resolves the client from the parsed credentials. On failure
 // it writes the error response and returns ok=false.
 func (h *Handler) authenticateClient(w http.ResponseWriter, r *http.Request, req *Request) (storage.Client, bool) {
-	client, oerr := AuthenticateClient(r.Context(), h.Storage, h.Logger, req.ClientID, req.ClientSecret)
+	client, oerr := AuthenticateClient(r.Context(), h.Storage, h.Logger, h.ClientAssertions, req.ClientAuth)
 	if oerr != nil {
 		h.writeError(w, r, oerr)
 		return storage.Client{}, false
@@ -356,11 +369,10 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		h.Logger.ErrorContext(r.Context(), "token request failed", "err", err)
 		oerr = &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
 	}
-	SetClientChallenge(w, r, oerr)
-	if oerr.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(oerr.RetryAfter.Seconds())))
+	if oerr.WWWAuthenticate == "" {
+		SetClientChallenge(w, r, oerr)
 	}
-	oauth2.WriteErrorResponse(h.Logger, w, oerr.Type, oerr.Description, oerr.Status)
+	oerr.Write(h.Logger, w)
 }
 
 // issue mints the standard token response — the single mint every standard grant

@@ -310,15 +310,15 @@ func TestClientAssertionTokenExchange(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	conn := microsoftConnector{
-		apiURL:          ts.URL,
-		graphURL:        ts.URL,
-		redirectURI:     "https://test.com",
-		clientID:        clientID,
-		clientSecret:    "should-not-be-used",
-		tenant:          "testtenant",
-		clientAssertion: file.Name(),
-	}
+	conn := openAssertionConnector(t, &Config{
+		APIURL:          ts.URL,
+		GraphURL:        ts.URL,
+		RedirectURI:     "https://test.com",
+		ClientID:        clientID,
+		ClientSecret:    "should-not-be-used",
+		Tenant:          "testtenant",
+		ClientAssertion: file.Name(),
+	})
 
 	req, _ := http.NewRequest("GET", ts.URL, nil)
 	conn.HandleCallback(connector.Scopes{}, nil, req)
@@ -338,6 +338,102 @@ func TestClientAssertionTokenExchange(t *testing.T) {
 	if receivedAuthorization != "" {
 		t.Errorf("Expected Authorization header to be empty, got %q", receivedAuthorization)
 	}
+}
+
+// TestClientAssertionRefreshDuringLogin verifies that when the access token
+// from the code exchange is already expired, the refresh the Graph client makes
+// during the login also authenticates with the assertion, and that the
+// connector data keeps the refreshed token.
+func TestClientAssertionRefreshDuringLogin(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "assertion.jwt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.WriteString("dummy-jwt-assertion")
+	file.Close()
+
+	type tokenRequest struct{ grantType, assertion, secret string }
+	var tokenRequests []tokenRequest
+	var graphAuthorization string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/testtenant/oauth2/v2.0/token":
+			body, _ := io.ReadAll(r.Body)
+			form, _ := url.ParseQuery(string(body))
+			tokenRequests = append(tokenRequests, tokenRequest{form.Get("grant_type"), form.Get("client_assertion"), form.Get("client_secret")})
+			w.Header().Set("Content-Type", "application/json")
+			if form.Get("grant_type") == "authorization_code" {
+				// Expires within oauth2's expiry delta: refreshed on first use.
+				w.Write([]byte(`{"access_token":"old","refresh_token":"rt1","token_type":"Bearer","expires_in":1}`))
+				return
+			}
+			w.Write([]byte(`{"access_token":"new","refresh_token":"rt2","token_type":"Bearer","expires_in":3600}`))
+		case "/v1.0/me":
+			graphAuthorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"id":"user-id","displayName":"Jane","userPrincipalName":"jane@example.com"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	conn := openAssertionConnector(t, &Config{
+		APIURL:          ts.URL,
+		GraphURL:        ts.URL,
+		RedirectURI:     "https://test.com",
+		ClientID:        clientID,
+		Tenant:          "testtenant",
+		ClientAssertion: file.Name(),
+	})
+
+	req, _ := http.NewRequest("GET", ts.URL+"?code=code", nil)
+	identity, err := conn.HandleCallback(connector.Scopes{OfflineAccess: true}, nil, req)
+	if err != nil {
+		t.Fatalf("HandleCallback: %v", err)
+	}
+
+	want := []tokenRequest{
+		{"authorization_code", "dummy-jwt-assertion", ""},
+		{"refresh_token", "dummy-jwt-assertion", ""},
+	}
+	if !reflect.DeepEqual(tokenRequests, want) {
+		t.Errorf("token requests = %+v, want %+v", tokenRequests, want)
+	}
+	if graphAuthorization != "Bearer new" {
+		t.Errorf("Graph Authorization = %q, want %q", graphAuthorization, "Bearer new")
+	}
+	var data connectorData
+	if err := json.Unmarshal(identity.ConnectorData, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.AccessToken != "new" || data.RefreshToken != "rt2" {
+		t.Errorf("connector data keeps %q/%q, want the refreshed token new/rt2", data.AccessToken, data.RefreshToken)
+	}
+
+	// A later refresh uses the same client, so the cached assertion: the
+	// file is not read again before the assertion is due.
+	if err := os.WriteFile(file.Name(), []byte("replaced"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	identity.ConnectorData, _ = json.Marshal(connectorData{AccessToken: "new", RefreshToken: "rt2", Expiry: time.Now().Add(-time.Hour)})
+	if _, err := conn.Refresh(t.Context(), connector.Scopes{OfflineAccess: true}, identity); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if last := tokenRequests[len(tokenRequests)-1]; last.grantType != "refresh_token" || last.assertion != "dummy-jwt-assertion" {
+		t.Errorf("later refresh sent %+v, want the cached assertion", last)
+	}
+}
+
+// openAssertionConnector opens a Microsoft connector through Open, which builds
+// the client that caches the assertion.
+func openAssertionConnector(t *testing.T, config *Config) *microsoftConnector {
+	t.Helper()
+	conn, err := config.Open("microsoft", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return conn.(*microsoftConnector)
 }
 
 func newTestServer(responses map[string]testResponse) *httptest.Server {

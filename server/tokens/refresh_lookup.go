@@ -21,12 +21,12 @@ var (
 )
 
 // LookupRefreshToken validates a refresh token against storage: it exists,
-// belongs to clientID when one is given, has not been claimed twice, and has not
+// belongs to clientID, has not been claimed twice, and has not
 // expired per strategy. It returns one of the Err* sentinels for a rejected
 // token, or a wrapped storage error for infrastructure failures. Both the
 // refresh grant and token introspection use it, so the validation lives in one
 // place.
-func LookupRefreshToken(ctx context.Context, s storage.Storage, strategy *RefreshStrategy, logger *slog.Logger, clientID *string, token *internal.RefreshToken) (*storage.RefreshToken, error) {
+func LookupRefreshToken(ctx context.Context, s storage.Storage, strategy *RefreshStrategy, logger *slog.Logger, clientID string, token *internal.RefreshToken) (*storage.RefreshToken, error) {
 	refresh, err := s.GetRefresh(ctx, token.RefreshId)
 	if err != nil {
 		if err != storage.ErrNotFound {
@@ -39,16 +39,12 @@ func LookupRefreshToken(ctx context.Context, s storage.Storage, strategy *Refres
 		return nil, ErrRefreshTokenInvalid
 	}
 
-	// Only check the client when one was provided (introspection does not).
 	// https://datatracker.ietf.org/doc/html/rfc6749#section-5.2
-	if clientID != nil && refresh.ClientID != *clientID {
-		logger.ErrorContext(ctx, "trying to claim token for different client", "client_id", *clientID, "refresh_client_id", refresh.ClientID)
+	if refresh.ClientID != clientID {
+		logger.ErrorContext(ctx, "trying to claim token for different client", "client_id", clientID, "refresh_client_id", refresh.ClientID)
 		return nil, ErrRefreshTokenClaimedByOtherClient
 	}
 
-	// Constant-time comparison of the token secret: introspection reaches this
-	// path unauthenticated, so a byte-by-byte '!=' would leak the secret via
-	// timing. Matches the client-secret/nonce comparisons elsewhere in the server.
 	if subtle.ConstantTimeCompare([]byte(refresh.Token), []byte(token.Token)) != 1 {
 		switch {
 		case !strategy.AllowedToReuse(refresh.LastUsed):

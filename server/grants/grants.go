@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -370,13 +369,7 @@ func (h *Handler) writeError(ctx context.Context, w http.ResponseWriter, err err
 		h.Logger.ErrorContext(ctx, "token request failed", "err", err)
 		oerr = &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
 	}
-	if oerr.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(oerr.RetryAfter.Seconds())))
-	}
-	if oerr.WWWAuthenticate != "" {
-		w.Header().Set("WWW-Authenticate", oerr.WWWAuthenticate)
-	}
-	oauth2.WriteErrorResponse(h.Logger, w, oerr.Type, oerr.Description, oerr.Status)
+	oerr.Write(h.Logger, w)
 }
 
 // issue mints the standard token response — the single mint every standard grant

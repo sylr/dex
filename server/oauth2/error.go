@@ -67,3 +67,14 @@ func WriteError(w http.ResponseWriter, typ, description string, statusCode int) 
 	w.Write(body)
 	return nil
 }
+
+// Write sends the OAuth error, including any challenge and retry interval.
+func (oerr *Error) Write(logger *slog.Logger, w http.ResponseWriter) {
+	if oerr.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(oerr.RetryAfter.Seconds())))
+	}
+	if oerr.WWWAuthenticate != "" {
+		w.Header().Set("WWW-Authenticate", oerr.WWWAuthenticate)
+	}
+	WriteErrorResponse(logger, w, oerr.Type, oerr.Description, oerr.Status)
+}

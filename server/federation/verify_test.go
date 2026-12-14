@@ -524,3 +524,33 @@ func TestUnavailableKeys(t *testing.T) {
 		t.Errorf("refused token reported as %v", err)
 	}
 }
+
+func TestUnavailableKeysDuringRotation(t *testing.T) {
+	before, after := newECSigner(t, "before"), newECSigner(t, "after")
+	srv := newIssuerServer(t, before)
+	now := &clock{now: epoch}
+	v := newVerifier(t, now, Credential{Issuer: srv.URL, Subject: subject, CAFile: srv.caFile})
+	verify := func(s *signer) error {
+		return v.VerifyClientAssertion(t.Context(), clientID, s.sign(t, srv.claims(now.Now())))
+	}
+	if err := verify(before); err != nil {
+		t.Fatal(err)
+	}
+	now.advance(minFetchInterval)
+	srv.Close()
+	// Both the failed refresh and an immediate retry during backoff are
+	// inconclusive for the new key. The cached key still works.
+	for range 2 {
+		err := verify(after)
+		var unavailable interface{ Unavailable() bool }
+		if !errors.As(err, &unavailable) || !unavailable.Unavailable() {
+			t.Errorf("expected unavailable after failed refresh, got %v", err)
+		}
+		if err := verify(before); err != nil {
+			t.Errorf("cached key: %v", err)
+		}
+		if err := verify(newECSigner(t, "before")); err == nil || errors.As(err, &unavailable) {
+			t.Errorf("invalid signature with known key ID: %v", err)
+		}
+	}
+}

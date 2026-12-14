@@ -269,6 +269,23 @@ func (h *Handler) introspectRefreshToken(ctx context.Context, token string) (*In
 		expiry = refresh.CreatedAt.Add(lifetime).Unix()
 	}
 
+	// Storage keeps the complete identity for refreshes. Disclose only
+	// claims the client was granted, just as when issuing signed tokens.
+	var extra IntrospectionExtra
+	for _, scope := range refresh.Scopes {
+		switch scope {
+		case tokens.ScopeEmail:
+			extra.Email = refresh.Claims.Email
+			extra.EmailVerified = &refresh.Claims.EmailVerified
+		case tokens.ScopeGroups:
+			extra.Groups = refresh.Claims.Groups
+		case tokens.ScopeProfile:
+			extra.Name = refresh.Claims.Username
+			extra.PreferredUsername = refresh.Claims.PreferredUsername
+			extra.Picture = refresh.Claims.Picture
+		}
+	}
+
 	return &Introspection{
 		Active:    true,
 		ClientID:  refresh.ClientID,
@@ -276,20 +293,10 @@ func (h *Handler) introspectRefreshToken(ctx context.Context, token string) (*In
 		NotBefore: refresh.CreatedAt.Unix(),
 		Expiry:    expiry,
 		Subject:   subjectString,
-		Username:  refresh.Claims.PreferredUsername,
-		// Refresh-token introspection does not resolve scopes, so the audience is
-		// the token's own client only.
-		Audience: tokens.GetAudience(refresh.ClientID, nil),
-		Issuer:   h.Issuer,
-
-		Extra: IntrospectionExtra{
-			Email:             refresh.Claims.Email,
-			EmailVerified:     &refresh.Claims.EmailVerified,
-			Groups:            refresh.Claims.Groups,
-			Name:              refresh.Claims.Username,
-			PreferredUsername: refresh.Claims.PreferredUsername,
-			Picture:           refresh.Claims.Picture,
-		},
+		Username:  extra.PreferredUsername,
+		Audience:  tokens.GetAudience(refresh.ClientID, nil),
+		Issuer:    h.Issuer,
+		Extra:     extra,
 		TokenType: "Bearer",
 		TokenUse:  "refresh_token",
 	}, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"errors"
 	"fmt"
@@ -34,6 +35,23 @@ const validUserCharacters = "BCDFGHJKLMNPQRSTVWXZ"
 // NewDeviceCode returns a 32 char alphanumeric cryptographically secure string
 func NewDeviceCode() string {
 	return newSecureID(32)
+}
+
+const deviceKeyPrefix = "v1-"
+
+// ClientBound distinguishes a request with a client-bound key from legacy
+// requests, whose raw alphanumeric device code contains no dash.
+func (r DeviceRequest) ClientBound() bool {
+	return strings.HasPrefix(r.DeviceCode, deviceKeyPrefix)
+}
+
+// DeviceTokenKey binds the code sent to the device to its client. Store
+// this key on both device records, keeping the raw code out of storage.
+// Length-prefix the ID so the two inputs cannot be repartitioned. The
+// lower-case encoding is also a valid Kubernetes resource name.
+func DeviceTokenKey(clientID, code string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s%s", len(clientID), clientID, code)))
+	return deviceKeyPrefix + encoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
 }
 
 // NewID returns a random string which can be used as an ID for objects.
@@ -686,11 +704,11 @@ func randomString(n int) string {
 type DeviceRequest struct {
 	// The code the user will enter in a browser
 	UserCode string
-	// The unique device code for device authentication
+	// The client-bound DeviceTokenKey shared with the device token.
 	DeviceCode string
 	// The client ID the code is for
 	ClientID string
-	// The Client Secret
+	// Legacy storage field. New requests never persist a client secret.
 	ClientSecret string
 	// The scopes the device requests
 	Scopes []string

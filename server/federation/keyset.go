@@ -89,8 +89,8 @@ func (s *keySet) verify(ctx context.Context, jws *jose.JSONWebSignature) ([]byte
 	}
 	next := s.published()
 	if !known && jws.Signatures[0].Header.KeyID != "" {
-		if next, err = s.keys(ctx, snap); err != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if next, err = s.keys(ctx, snap); err != nil {
+			return nil, err
 		}
 	}
 	if next != nil && next != snap {
@@ -156,6 +156,11 @@ func (s *keySet) keys(ctx context.Context, stale *snapshot) (*snapshot, error) {
 		if !s.startFetchLocked(now) {
 			// Throttled: make do with the keys there are.
 			defer s.mu.Unlock()
+			// A failed refresh leaves an unknown key ID unresolved, including
+			// for retries during backoff. Cached signatures can still succeed.
+			if stale != nil && stale == s.snap && s.fetchErr != nil {
+				return nil, unavailableError{fmt.Errorf("refresh keys of %s: %w", s.name, s.fetchErr)}
+			}
 			return s.usableLocked(now)
 		}
 		done := s.inflight

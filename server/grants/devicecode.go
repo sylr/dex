@@ -3,6 +3,7 @@ package grants
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -27,10 +28,10 @@ func (g *deviceCode) GrantType() string {
 	return oauth2.GrantTypeDeviceCode
 }
 
-// RequiresClientAuth is false: the device is identified by the device code, not
-// client credentials.
+// Polls must identify the same public client or authenticate the same
+// confidential client that requested the code (RFC 8628 section 3.4).
 func (g *deviceCode) RequiresClientAuth() bool {
-	return false
+	return true
 }
 
 func (g *deviceCode) ScopePolicy() ScopePolicy {
@@ -46,58 +47,60 @@ func (g *deviceCode) Authorize(ctx context.Context, req *Request, client storage
 		return nil, &oauth2.Error{Type: oauth2.InvalidRequest, Description: "No device code received", Status: http.StatusBadRequest}
 	}
 
-	now := g.now()
-	deviceToken, err := g.storage.GetDeviceToken(ctx, req.DeviceCode)
-	if err != nil {
-		if err != storage.ErrNotFound {
-			g.logger.ErrorContext(ctx, "failed to get device code", "err", err)
+	key := storage.DeviceTokenKey(client.ID, req.DeviceCode)
+	var resp tokens.Response
+	var pending *oauth2.Error
+	// Verification and consumption share the same atomic update. A storage
+	// backend may retry the updater, so only use the last committed result.
+	err := g.storage.UpdateDeviceToken(ctx, key, func(old storage.DeviceToken) (storage.DeviceToken, error) {
+		pending = nil
+		now := g.now()
+		if old.DeviceCode != key {
+			return old, storage.ErrNotFound
 		}
-		return nil, &oauth2.Error{Type: oauth2.InvalidRequest, Description: "Invalid Device code.", Status: http.StatusBadRequest}
-	}
-	if now.After(deviceToken.Expiry) {
-		return nil, &oauth2.Error{Type: oauth2.DeviceTokenExpired, Status: http.StatusBadRequest}
-	}
-
-	// Rate limiting: increase the poll interval until the device waits long enough.
-	slowDown := false
-	pollInterval := deviceToken.PollIntervalSeconds
-	if now.Before(deviceToken.LastRequestTime.Add(time.Second * time.Duration(pollInterval))) {
-		slowDown = true
-		pollInterval += 5
-	} else {
-		pollInterval = 5
-	}
-
-	switch deviceToken.Status {
-	case oauth2.DeviceTokenPending:
-		updater := func(old storage.DeviceToken) (storage.DeviceToken, error) {
-			old.PollIntervalSeconds = pollInterval
+		if !now.Before(old.Expiry) {
+			return old, &oauth2.Error{Type: oauth2.DeviceTokenExpired, Status: http.StatusBadRequest}
+		}
+		switch old.Status {
+		case oauth2.DeviceTokenAuthorizing:
+			// Leave the callback's in-progress write undisturbed.
+			return old, &oauth2.Error{Type: oauth2.DeviceTokenPending, Status: http.StatusBadRequest}
+		case oauth2.DeviceTokenPending:
+			pending = &oauth2.Error{Type: oauth2.DeviceTokenPending, Status: http.StatusBadRequest}
+			if now.Before(old.LastRequestTime.Add(time.Second * time.Duration(old.PollIntervalSeconds))) {
+				pending.Type = oauth2.DeviceTokenSlowDown
+				old.PollIntervalSeconds += 5
+			} else {
+				old.PollIntervalSeconds = 5
+			}
 			old.LastRequestTime = now
-			return old, nil
+		case oauth2.DeviceTokenComplete:
+			if oerr := verifyPKCE(req.CodeVerifier, old.PKCE); oerr != nil {
+				return old, oerr
+			}
+			if err := json.Unmarshal([]byte(old.Token), &resp); err != nil {
+				return old, err
+			}
+			old.Status = oauth2.DeviceTokenConsumed
+			old.Token = ""
+		default:
+			return old, storage.ErrNotFound
 		}
-		if err := g.storage.UpdateDeviceToken(ctx, req.DeviceCode, updater); err != nil {
-			g.logger.ErrorContext(ctx, "failed to update device token", "err", err)
-			return nil, &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
-		}
-		if slowDown {
-			return nil, &oauth2.Error{Type: oauth2.DeviceTokenSlowDown, Status: http.StatusBadRequest}
-		}
-		return nil, &oauth2.Error{Type: oauth2.DeviceTokenPending, Status: http.StatusBadRequest}
-
-	case oauth2.DeviceTokenComplete:
-		if oerr := verifyPKCE(req.CodeVerifier, deviceToken.PKCE); oerr != nil {
+		return old, nil
+	})
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, &oauth2.Error{Type: oauth2.InvalidGrant, Description: "Invalid device code.", Status: http.StatusBadRequest}
+	}
+	if err != nil {
+		var oerr *oauth2.Error
+		if errors.As(err, &oerr) {
 			return nil, oerr
 		}
-		// The token was minted by the browser callback and stored as a serialized
-		// tokens.Response. Decode it so it is written like every other grant's response.
-		var resp tokens.Response
-		if err := json.Unmarshal([]byte(deviceToken.Token), &resp); err != nil {
-			g.logger.ErrorContext(ctx, "failed to decode stored device token response", "err", err)
-			return nil, &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
-		}
-		return resp, nil
-
-	default:
-		return nil, &oauth2.Error{Type: oauth2.InvalidRequest, Description: "Invalid Device code.", Status: http.StatusBadRequest}
+		g.logger.ErrorContext(ctx, "failed to update device token", "err", err)
+		return nil, &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
 	}
+	if pending != nil {
+		return nil, pending
+	}
+	return resp, nil
 }

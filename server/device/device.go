@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -160,9 +160,7 @@ func (h *Handler) parseDeviceCodeRequest(r *http.Request) (deviceCodeRequest, *d
 	if oerr != nil {
 		return deviceCodeRequest{}, oauth2FlowError(oerr)
 	}
-	// The callback authenticates the client again with what this request
-	// stored, and the device's polls are not authenticated at all: a
-	// short-lived assertion would bind nothing past this request.
+	// Device authorization supports public and shared-secret clients.
 	if clientAuth.Method == grants.ClientAuthJWTAssertion {
 		return deviceCodeRequest{}, &deviceFlowError{
 			status:          http.StatusUnauthorized,
@@ -188,23 +186,23 @@ func (h *Handler) createDeviceAuthorization(ctx context.Context, req deviceCodeR
 	h.Logger.InfoContext(ctx, "received device request", "client_id", req.clientAuth.ID, "scoped", req.scopes)
 
 	deviceCode := storage.NewDeviceCode()
+	key := storage.DeviceTokenKey(req.clientAuth.ID, deviceCode)
 	userCode := storage.NewUserCode()
 	expireTime := h.Now().Add(h.RequestsValidFor)
 
 	if err := h.Storage.CreateDeviceRequest(ctx, storage.DeviceRequest{
-		UserCode:     userCode,
-		DeviceCode:   deviceCode,
-		ClientID:     req.clientAuth.ID,
-		ClientSecret: req.clientAuth.Secret,
-		Scopes:       req.scopes,
-		Expiry:       expireTime,
+		UserCode:   userCode,
+		DeviceCode: key,
+		ClientID:   req.clientAuth.ID,
+		Scopes:     req.scopes,
+		Expiry:     expireTime,
 	}); err != nil {
 		h.Logger.ErrorContext(ctx, "failed to store device request", "err", err)
 		return nil, &deviceFlowError{status: http.StatusInternalServerError, code: oauth2.InvalidRequest}
 	}
 
 	if err := h.Storage.CreateDeviceToken(ctx, storage.DeviceToken{
-		DeviceCode:          deviceCode,
+		DeviceCode:          key,
 		Status:              oauth2.DeviceTokenPending,
 		Expiry:              expireTime,
 		LastRequestTime:     h.Now(),
@@ -326,11 +324,16 @@ func (h *Handler) verifyUserCode(w http.ResponseWriter, r *http.Request) {
 	u.Path = path.Join(u.Path, "/auth")
 	q := u.Query()
 	q.Set("client_id", deviceRequest.ClientID)
-	// Do not put client_secret in this browser redirect: /auth is the
-	// authorization endpoint and never consumes it, so it would only leak the
-	// confidential secret into browser history, Referer, and access logs. The
-	// client is authenticated later in completeDeviceAuthorization against the
-	// stored device request.
+	// Bind the browser's authorization code to this particular device.
+	// Only the challenge travels through the browser. The device's own
+	// optional PKCE challenge is checked separately when it polls.
+	challenge, err := oauth2.CalculateCodeChallenge(deviceRequest.DeviceCode, oauth2.PKCEMethodS256)
+	if err != nil {
+		h.renderError(r, w, http.StatusInternalServerError, "Failed to start authorization.")
+		return
+	}
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", oauth2.PKCEMethodS256)
 	q.Set("state", deviceRequest.UserCode)
 	q.Set("response_type", "code")
 	q.Set("redirect_uri", h.IssuerURL.AbsPath(oauth2.DeviceCallbackURI))
@@ -347,7 +350,7 @@ func (h *Handler) handleDeviceCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientName, ferr := h.completeDeviceAuthorization(w, r)
+	clientName, ferr := h.completeDeviceAuthorization(r)
 	if ferr != nil {
 		h.writeFlowError(r, w, ferr)
 		return
@@ -363,7 +366,7 @@ func (h *Handler) handleDeviceCallback(w http.ResponseWriter, r *http.Request) {
 // authorization code for tokens and stores them against the device code so the
 // polling device_code grant can return them. It returns the client name for the
 // success page.
-func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Request) (string, *deviceFlowError) {
+func (h *Handler) completeDeviceAuthorization(r *http.Request) (string, *deviceFlowError) {
 	ctx := r.Context()
 
 	userCode := r.FormValue("state")
@@ -401,27 +404,71 @@ func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Req
 		return "", &deviceFlowError{status: status, message: "Invalid or expired user code."}
 	}
 
-	// Bind the auth code to this device request: it must have been minted for the
-	// same client and issued to the device callback redirect. The authorization_code
-	// grant enforces the same client/redirect binding (see grants/authcode.go); the
-	// device callback must not skip it, or a code minted for one client could be
-	// redeemed against another client's device request (cross-client token theft).
-	// The redirect is matched on its parsed path suffix, mirroring how the auth flow
-	// recognizes the device callback: the issuer path prefix does not matter, and a
-	// "/device/callback" in the query string can not spoof it. A value that fails to
-	// parse is not a valid device redirect.
-	redirectURL, err := url.Parse(authCode.RedirectURI)
-	validRedirect := err == nil && strings.HasSuffix(redirectURL.Path, oauth2.DeviceCallbackURI)
-	if authCode.ClientID != deviceReq.ClientID || !validRedirect {
+	// A browser may have several authorizations in flight for the same
+	// client. Check the original challenge and the exact callback path
+	// and scopes before consuming either code.
+	challenge, err := oauth2.CalculateCodeChallenge(deviceReq.DeviceCode, oauth2.PKCEMethodS256)
+	if err != nil || authCode.PKCE.CodeChallengeMethod != oauth2.PKCEMethodS256 ||
+		authCode.PKCE.CodeChallenge != challenge || authCode.ClientID != deviceReq.ClientID ||
+		authCode.RedirectURI != h.IssuerURL.AbsPath(oauth2.DeviceCallbackURI) ||
+		!slices.Equal(authCode.Scopes, deviceReq.Scopes) {
 		h.Logger.ErrorContext(ctx, "device callback: auth code does not match the device request",
 			"auth_code_client_id", authCode.ClientID, "device_client_id", deviceReq.ClientID)
 		return "", &deviceFlowError{status: http.StatusBadRequest, message: "Invalid or expired auth code."}
 	}
 
-	client, oerr := grants.AuthenticateClient(ctx, h.Storage, h.Logger, nil, grants.SecretAuth(deviceReq.ClientID, deviceReq.ClientSecret))
-	if oerr != nil {
-		return "", oauth2FlowError(oerr)
+	// The device authenticates at issuance and polling. The browser only
+	// needs the current client record. Reject pre-upgrade, unbound requests.
+	if !deviceReq.ClientBound() {
+		return "", &deviceFlowError{status: http.StatusBadRequest, message: "Restart device authorization."}
 	}
+	client, err := h.Storage.GetClient(ctx, deviceReq.ClientID)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		h.Logger.ErrorContext(ctx, "failed to get device client", "err", err)
+		return "", &deviceFlowError{status: http.StatusInternalServerError, message: "Failed to get client."}
+	}
+	if err != nil || client.ID != deviceReq.ClientID {
+		return "", &deviceFlowError{status: http.StatusBadRequest, message: "Invalid device client."}
+	}
+
+	// Claim the pending request before minting. Concurrent or repeated
+	// callbacks must never issue a second set of tokens for this device.
+	claim := func(old storage.DeviceToken) (storage.DeviceToken, error) {
+		if old.Status != oauth2.DeviceTokenPending || !h.Now().Before(old.Expiry) {
+			return old, storage.ErrNotFound
+		}
+		old.Status = oauth2.DeviceTokenAuthorizing
+		return old, nil
+	}
+	if err := h.Storage.UpdateDeviceToken(ctx, deviceReq.DeviceCode, claim); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return "", &deviceFlowError{status: http.StatusBadRequest, message: "Invalid or expired device code."}
+		}
+		h.Logger.ErrorContext(ctx, "failed to claim device code", "err", err)
+		return "", &deviceFlowError{status: http.StatusInternalServerError, message: "Failed to claim device code."}
+	}
+
+	// A failed exchange must leave the user able to authorize again with a
+	// new authorization code. A failed write may actually have committed,
+	// so never reopen a completed or consumed response.
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		err := h.Storage.UpdateDeviceToken(cleanup, deviceReq.DeviceCode, func(old storage.DeviceToken) (storage.DeviceToken, error) {
+			if old.Status != oauth2.DeviceTokenAuthorizing {
+				return old, storage.ErrNotFound
+			}
+			old.Status = oauth2.DeviceTokenPending
+			return old, nil
+		})
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			h.Logger.ErrorContext(cleanup, "failed to release device authorization", "err", err)
+		}
+	}()
 
 	// ExchangeAuthCode consumes the code (its atomic single-use gate) and returns
 	// what to issue; the tokens are minted here.
@@ -436,26 +483,14 @@ func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Req
 		return "", &deviceFlowError{status: http.StatusInternalServerError, message: "Failed to exchange auth code."}
 	}
 
-	old, err := h.Storage.GetDeviceToken(ctx, deviceReq.DeviceCode)
-	if err != nil || h.Now().After(old.Expiry) {
-		status := http.StatusBadRequest
-		if err != nil && err != storage.ErrNotFound {
-			h.Logger.ErrorContext(ctx, "failed to get device token", "err", err)
-			status = http.StatusInternalServerError
-		}
-		return "", &deviceFlowError{status: status, message: "Invalid or expired device code."}
+	respStr, err := json.Marshal(resp)
+	if err != nil {
+		h.Logger.ErrorContext(ctx, "failed to marshal device token response", "err", err)
+		return "", &deviceFlowError{status: http.StatusInternalServerError, message: "Failed to issue tokens."}
 	}
-
-	// Store the token against the device code and mark it complete.
 	updater := func(old storage.DeviceToken) (storage.DeviceToken, error) {
-		if old.Status == oauth2.DeviceTokenComplete {
-			return old, errors.New("device token already complete")
-		}
-		respStr, err := json.Marshal(resp)
-		if err != nil {
-			h.Logger.ErrorContext(ctx, "failed to marshal device token response", "err", err)
-			h.renderError(r, w, http.StatusInternalServerError, "")
-			return old, err
+		if old.Status != oauth2.DeviceTokenAuthorizing || !h.Now().Before(old.Expiry) {
+			return old, storage.ErrNotFound
 		}
 		old.Token = string(respStr)
 		old.Status = oauth2.DeviceTokenComplete
@@ -466,5 +501,6 @@ func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Req
 		return "", &deviceFlowError{status: http.StatusBadRequest, message: ""}
 	}
 
+	completed = true
 	return client.Name, nil
 }

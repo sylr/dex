@@ -35,7 +35,13 @@ func (s staticClientsStorage) GetClient(ctx context.Context, id string) (Client,
 	if client, ok := s.clientsByID[id]; ok {
 		return client, nil
 	}
-	return s.Storage.GetClient(ctx, id)
+	client, err := s.Storage.GetClient(ctx, id)
+	// A backend with a loose collation must not surface a shadowed client
+	// through an alternate spelling of its ID.
+	if err == nil && client.ID != id {
+		return Client{}, ErrNotFound
+	}
+	return client, err
 }
 
 func (s staticClientsStorage) isStatic(id string) bool {

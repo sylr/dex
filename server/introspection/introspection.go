@@ -10,6 +10,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 
+	"github.com/dexidp/dex/server/grants"
 	"github.com/dexidp/dex/server/internal"
 	"github.com/dexidp/dex/server/oauth2"
 	"github.com/dexidp/dex/server/router"
@@ -93,10 +94,6 @@ type IntrospectionExtra struct {
 	// SessionID is the "sid" claim carried by tokens issued under a browser
 	// session. Absent for tokens minted without one — client credentials, or any
 	// token at all when sessions are disabled.
-	//
-	// Note what this does not mean: introspection reports on the token, not on the
-	// session. A token from a session that has since ended still introspects as
-	// active until it expires, because nothing here consults session storage.
 	SessionID string `json:"sid,omitempty"`
 
 	Email         string `json:"email,omitempty"`
@@ -164,11 +161,12 @@ func newIntrospectBadRequestError(desc string) *introspectionError {
 // Handler serves the OAuth2 token introspection endpoint. It validates refresh
 // tokens with tokens.LookupRefreshToken, the same lookup the refresh grant uses.
 type Handler struct {
-	Issuer        string
-	Signer        signer.Signer
-	Storage       storage.Storage
-	Logger        *slog.Logger
-	RefreshPolicy *tokens.RefreshStrategy
+	Issuer           string
+	Signer           signer.Signer
+	Storage          storage.Storage
+	Logger           *slog.Logger
+	RefreshPolicy    *tokens.RefreshStrategy
+	ClientAssertions grants.ClientAssertionVerifier
 
 	// Sessions resolves whether the browser session a token was issued under is
 	// still alive. Nil when sessions are disabled, in which case no token carries
@@ -230,7 +228,7 @@ func (h *Handler) getTokenFromRequest(r *http.Request) (string, TokenTypeEnum, e
 	return token, tokenType, nil
 }
 
-func (h *Handler) introspectRefreshToken(ctx context.Context, token string) (*Introspection, error) {
+func (h *Handler) introspectRefreshToken(ctx context.Context, token string, client storage.Client) (*Introspection, error) {
 	rToken := new(internal.RefreshToken)
 	if err := internal.Unmarshal(token, rToken); err != nil {
 		// For backward compatibility, assume the refresh_token is a raw refresh token ID
@@ -242,7 +240,7 @@ func (h *Handler) introspectRefreshToken(ctx context.Context, token string) (*In
 		rToken = &internal.RefreshToken{RefreshId: token, Token: ""}
 	}
 
-	refresh, err := tokens.LookupRefreshToken(ctx, h.Storage, h.RefreshPolicy, h.Logger, nil, rToken)
+	refresh, err := tokens.LookupRefreshToken(ctx, h.Storage, h.RefreshPolicy, h.Logger, client.ID, rToken)
 	if err != nil {
 		// A rejected token (unknown, revoked or expired) is reported as inactive;
 		// only an infrastructure failure is a server error.
@@ -253,6 +251,23 @@ func (h *Handler) introspectRefreshToken(ctx context.Context, token string) (*In
 		}
 		h.Logger.ErrorContext(ctx, "failed to get refresh token", "err", err)
 		return nil, newIntrospectInternalServerError()
+	}
+
+	if client.RefreshBoundToSession() {
+		// The session ID is recorded on the offline reference, not the
+		// refresh token. A replaced reference cannot vouch for an old token.
+		offline, err := h.Storage.GetOfflineSessions(ctx, refresh.Claims.UserID, refresh.ConnectorID)
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, newIntrospectInactiveTokenError()
+		}
+		if err != nil {
+			h.Logger.ErrorContext(ctx, "failed to get offline session", "err", err)
+			return nil, newIntrospectInternalServerError()
+		}
+		ref := offline.Refresh[client.ID]
+		if ref == nil || ref.ID != refresh.ID || (ref.SessionID != "" && !h.Sessions.Alive(ctx, ref.SessionID)) {
+			return nil, newIntrospectInactiveTokenError()
+		}
 	}
 
 	subjectString, sErr := tokens.GenSubject(refresh.Claims.UserID, refresh.ConnectorID)
@@ -312,8 +327,8 @@ func (h *Handler) sessionAlive(ctx context.Context, client storage.Client, subje
 	return h.Sessions.Alive(ctx, sessionID)
 }
 
-func (h *Handler) introspectAccessToken(ctx context.Context, token string) (*Introspection, error) {
-	verifier := oidc.NewVerifier(h.Issuer, &signer.KeySet{Signer: h.Signer, AcceptAccessTokens: true}, &oidc.Config{SkipClientIDCheck: true})
+func (h *Handler) introspectAccessToken(ctx context.Context, token, callerID string) (*Introspection, error) {
+	verifier := oidc.NewVerifier(h.Issuer, &signer.KeySet{Signer: h.Signer, AcceptAccessTokens: true}, &oidc.Config{ClientID: callerID})
 	idToken, err := verifier.Verify(ctx, token)
 	if err != nil {
 		return nil, newIntrospectInactiveTokenError()
@@ -344,7 +359,7 @@ func (h *Handler) introspectAccessToken(ctx context.Context, token string) (*Int
 		return nil, newIntrospectInternalServerError()
 	}
 
-	if !h.sessionAlive(ctx, client, idToken.Subject, claims.SessionID) {
+	if client.ID != clientID || !h.sessionAlive(ctx, client, idToken.Subject, claims.SessionID) {
 		return nil, newIntrospectInactiveTokenError()
 	}
 
@@ -365,17 +380,42 @@ func (h *Handler) introspectAccessToken(ctx context.Context, token string) (*Int
 	}, nil
 }
 
+// Introspection is for authenticated clients. A public client ID alone
+// cannot authorize disclosure of token metadata.
+func (h *Handler) authenticate(r *http.Request) (storage.Client, *oauth2.Error) {
+	auth, oerr := grants.ClientCredentials(r, r.PostForm)
+	if oerr != nil {
+		return storage.Client{}, oerr
+	}
+	client, oerr := grants.AuthenticateClient(r.Context(), h.Storage, h.Logger, h.ClientAssertions, auth)
+	if oerr != nil {
+		return storage.Client{}, oerr
+	}
+	if client.Public {
+		return storage.Client{}, &oauth2.Error{Type: oauth2.InvalidClient, Status: http.StatusUnauthorized,
+			Description: "Invalid client credentials.", WWWAuthenticate: oauth2.BasicChallenge}
+	}
+	return client, nil
+}
+
 func (h *Handler) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	ctx := r.Context()
 
 	var introspect *Introspection
 	token, tokenType, err := h.getTokenFromRequest(r)
 	if err == nil {
+		caller, oerr := h.authenticate(r)
+		if oerr != nil {
+			oerr.Write(h.Logger, w)
+			return
+		}
 		switch tokenType {
 		case AccessToken:
-			introspect, err = h.introspectAccessToken(ctx, token)
+			introspect, err = h.introspectAccessToken(ctx, token, caller.ID)
 		case RefreshToken:
-			introspect, err = h.introspectRefreshToken(ctx, token)
+			introspect, err = h.introspectRefreshToken(ctx, token, caller)
 		default:
 			// Token type is neither handled token types.
 			h.Logger.ErrorContext(ctx, "unknown token type", "token_type", tokenType)

@@ -320,3 +320,20 @@ func TestSecretAuth(t *testing.T) {
 	require.Equal(t, ClientAuth{ID: "app", Method: ClientAuthNone}, SecretAuth("app", ""))
 	require.Equal(t, ClientAuth{ID: "app", Method: ClientAuthSecretPost, Secret: "s"}, SecretAuth("app", "s"))
 }
+
+func TestAuthenticateClientRejectsShadowedCredentials(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	for _, stale := range []storage.Client{{ID: "app", Public: true}, {ID: "app", Secret: "old"}} {
+		s := memory.New(logger)
+		require.NoError(t, s.CreateClient(t.Context(), stale))
+		db := foldingStorage{s}
+		clients := storage.WithStaticClients(db, []storage.Client{{ID: "app", Name: "Federated app"}})
+		_, err := clients.GetClient(t.Context(), "APP")
+		require.ErrorIs(t, err, storage.ErrNotFound)
+		for _, store := range []storage.Storage{db, clients} {
+			_, oerr := AuthenticateClient(t.Context(), store, logger, nil, SecretAuth("APP", stale.Secret))
+			require.NotNil(t, oerr)
+			require.Equal(t, oauth2.InvalidClient, oerr.Type)
+		}
+	}
+}

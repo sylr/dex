@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/dexidp/dex/server/device"
 	"github.com/dexidp/dex/server/oauth2"
 	"github.com/dexidp/dex/storage"
 )
@@ -105,7 +108,7 @@ func TestDeviceTokenResponse(t *testing.T) {
 				PollIntervalSeconds: 0,
 			},
 			testDeviceCode:         "bar",
-			expectedServerResponse: oauth2.InvalidRequest,
+			expectedServerResponse: oauth2.InvalidGrant,
 			expectedResponseCode:   http.StatusBadRequest,
 		},
 		{
@@ -260,6 +263,11 @@ func TestDeviceTokenResponse(t *testing.T) {
 			})
 			defer httpServer.Close()
 
+			if err := s.storage.CreateClient(ctx, storage.Client{ID: "testclient", Public: true}); err != nil {
+				t.Fatal(err)
+			}
+			tc.testDeviceToken.DeviceCode = storage.DeviceTokenKey("testclient", tc.testDeviceToken.DeviceCode)
+			tc.testDeviceRequest.DeviceCode = tc.testDeviceToken.DeviceCode
 			if err := s.storage.CreateDeviceRequest(ctx, tc.testDeviceRequest); err != nil {
 				t.Fatalf("Failed to store device token %v", err)
 			}
@@ -277,6 +285,7 @@ func TestDeviceTokenResponse(t *testing.T) {
 			data := url.Values{}
 			data.Set("grant_type", oauth2.GrantTypeDeviceCode)
 			data.Set("device_code", tc.testDeviceCode)
+			data.Set("client_id", "testclient")
 			if tc.testCodeVerifier != "" {
 				data.Set("code_verifier", tc.testCodeVerifier)
 			}
@@ -324,4 +333,73 @@ func expectJSONErrorResponse(testCase string, body []byte, expectedError string,
 	if jsonMap["error"] != expectedError {
 		t.Errorf("Test Case %s expected error %v, received %v", testCase, expectedError, jsonMap["error"])
 	}
+}
+
+func TestDevicePollClientBindingAndSingleUse(t *testing.T) {
+	ts, s := newTestServer(t, nil)
+	defer ts.Close()
+	ctx := t.Context()
+	for _, id := range []string{"owner", "other"} {
+		require.NoError(t, s.storage.CreateClient(ctx, storage.Client{ID: id, Secret: "secret"}))
+	}
+	post := func(path, id, secret string, form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, s.issuerURL.AbsPath(path), bytes.NewBufferString(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if id != "" {
+			req.SetBasicAuth(id, secret)
+		}
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, req)
+		return rr
+	}
+	rr := post("/device/code", "owner", "secret", url.Values{"code_challenge": {"verifier"}})
+	require.Equal(t, http.StatusOK, rr.Code)
+	var codes device.DeviceCodeResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &codes))
+	request, err := s.storage.GetDeviceRequest(ctx, codes.UserCode)
+	require.NoError(t, err)
+	require.Empty(t, request.ClientSecret)
+	require.NotEqual(t, codes.DeviceCode, request.DeviceCode)
+	require.NoError(t, s.storage.UpdateDeviceToken(ctx, request.DeviceCode, func(old storage.DeviceToken) (storage.DeviceToken, error) {
+		old.Status = oauth2.DeviceTokenComplete
+		old.Token = `{"access_token":"issued-token","token_type":"bearer"}`
+		return old, nil
+	}))
+	poll := func(id, secret, verifier string) *httptest.ResponseRecorder {
+		return post("/token", id, secret, url.Values{
+			"grant_type": {oauth2.GrantTypeDeviceCode}, "device_code": {codes.DeviceCode}, "code_verifier": {verifier},
+		})
+	}
+	require.Equal(t, http.StatusUnauthorized, poll("", "", "verifier").Code)
+	require.Equal(t, http.StatusUnauthorized, poll("owner", "wrong", "verifier").Code)
+	require.Equal(t, http.StatusBadRequest, poll("other", "secret", "verifier").Code)
+	require.Equal(t, http.StatusBadRequest, poll("owner", "secret", "wrong").Code)
+
+	const workers = 8
+	results := make(chan *httptest.ResponseRecorder, workers)
+	start := make(chan struct{})
+	for range workers {
+		go func() {
+			<-start
+			results <- poll("owner", "secret", "verifier")
+		}()
+	}
+	close(start)
+	successes := 0
+	for range workers {
+		result := <-results
+		if result.Code == http.StatusOK {
+			successes++
+			require.Contains(t, result.Body.String(), "issued-token")
+		} else {
+			require.Equal(t, http.StatusBadRequest, result.Code)
+			require.NotContains(t, result.Body.String(), "issued-token")
+			expectJSONErrorResponse(t.Name(), result.Body.Bytes(), oauth2.InvalidGrant, t)
+		}
+	}
+	require.Equal(t, 1, successes)
+	stored, err := s.storage.GetDeviceToken(ctx, request.DeviceCode)
+	require.NoError(t, err)
+	require.Equal(t, oauth2.DeviceTokenConsumed, stored.Status)
+	require.Empty(t, stored.Token)
 }

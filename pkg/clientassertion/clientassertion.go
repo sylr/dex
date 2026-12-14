@@ -212,10 +212,12 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// The provider refused the assertion: it may have been replaced early,
 	// for example after the service account was recreated, so read the file
 	// again. The file is never read more often than minRereadInterval.
-	if resp.StatusCode == http.StatusUnauthorized || (resp.StatusCode == http.StatusBadRequest && code == "invalid_client") {
+	if resp.StatusCode == http.StatusUnauthorized || code == "invalid_client" {
 		t.source.invalidate(generation)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+	// x/oauth2 also returns a RetrieveError for a 2xx response carrying
+	// an OAuth error, including its decoded description and URI.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 || code != "" {
 		return safeError(resp, code), nil
 	}
 	return redact(resp, respBody, assertion), nil
@@ -223,7 +225,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // errorCode returns the OAuth error code of a token endpoint error response,
 // JSON or form-encoded as golang.org/x/oauth2 accepts, or "" when there is
-// none or it is not a plain code.
+// none. Never copy a provider-defined value into the logged error.
 func errorCode(contentType string, body []byte) string {
 	var code string
 	mediaType, _, _ := mime.ParseMediaType(contentType)
@@ -240,15 +242,14 @@ func errorCode(contentType string, body []byte) string {
 			code = e.Error
 		}
 	}
-	if len(code) == 0 || len(code) > 64 {
-		return ""
+	switch code {
+	case "", "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+		"unsupported_grant_type", "invalid_scope", "server_error", "temporarily_unavailable":
+		return code
+	default:
+		// Even a short, plain-looking code can contain a credential.
+		return "server_error"
 	}
-	for _, r := range code {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
-			return ""
-		}
-	}
-	return code
 }
 
 // safeError replaces an error response with one that holds only its status

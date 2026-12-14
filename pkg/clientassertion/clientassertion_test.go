@@ -157,6 +157,19 @@ func TestEchoedAssertionIsRedacted(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, url.Values{"error": {"invalid_request"}, "error_description": {form.Encode()}}.Encode())
 		}, "invalid_request"},
+		{"JSON error with success status", func(w http.ResponseWriter, form url.Values) {
+			w.Header().Set("Content-Type", "application/json")
+			escaped := strings.ReplaceAll(form.Get("client_assertion"), ".", `\u002e`)
+			io.WriteString(w, `{"error":"invalid_grant","error_description":"`+escaped+`","error_uri":"`+form.Get("refresh_token")+`"}`)
+		}, "invalid_grant"},
+		{"form error with success status", func(w http.ResponseWriter, form url.Values) {
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			io.WriteString(w, url.Values{"error": {"invalid_request"}, "error_description": {form.Encode()}}.Encode())
+		}, "invalid_request"},
+		{"credential in error code", func(w http.ResponseWriter, form url.Values) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"access_token":"ignored","error":"`+form.Get("refresh_token")+`"}`)
+		}, "server_error"},
 		{"raw body", func(w http.ResponseWriter, form url.Values) {
 			w.WriteHeader(http.StatusBadGateway)
 			io.WriteString(w, "upstream rejected "+form.Encode())

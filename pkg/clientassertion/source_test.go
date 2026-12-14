@@ -349,8 +349,8 @@ func TestErrorCode(t *testing.T) {
 		{"application/json; charset=utf-8", `{"error":"invalid_grant","error_description":"x"}`, "invalid_grant"},
 		{"application/x-www-form-urlencoded", `error=invalid_client&error_description=x`, "invalid_client"},
 		{"text/plain", `error=invalid_client`, "invalid_client"},
-		{"application/json", `{"error":"not a code"}`, ""},
-		{"application/json", `{"error":"` + strings.Repeat("a", 65) + `"}`, ""},
+		{"application/json", `{"error":"not a code"}`, "server_error"},
+		{"application/json", `{"error":"` + strings.Repeat("a", 65) + `"}`, "server_error"},
 		{"text/html", `<html>`, ""},
 	} {
 		if got := errorCode(tc.contentType, []byte(tc.body)); got != tc.want {
@@ -438,6 +438,7 @@ func TestTransportInvalidatesOnRefusal(t *testing.T) {
 	}{
 		{"401", http.StatusUnauthorized, `{"error":"invalid_client"}`, true},
 		{"401 without body", http.StatusUnauthorized, ``, true},
+		{"200 invalid_client", http.StatusOK, `{"error":"invalid_client"}`, true},
 		{"400 invalid_client", http.StatusBadRequest, `{"error":"invalid_client"}`, true},
 		{"400 invalid_grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, false},
 		{"400 without body", http.StatusBadRequest, ``, false},

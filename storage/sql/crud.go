@@ -1410,10 +1410,13 @@ func (c *conn) UpdateDeviceToken(ctx context.Context, deviceCode string, updater
 		if err != nil {
 			return err
 		}
+		// Compare the previous status in the write as well. A concurrent
+		// redemption must not succeed under weaker transaction isolation.
+		status := r.Status
 		if r, err = updater(r); err != nil {
 			return err
 		}
-		_, err = tx.Exec(`
+		result, err := tx.Exec(`
 			update device_token
 			set
 				status = $1,
@@ -1423,12 +1426,21 @@ func (c *conn) UpdateDeviceToken(ctx context.Context, deviceCode string, updater
 				code_challenge = $5,
 				code_challenge_method = $6
 			where
-				device_code = $7
+				device_code = $7 and status = $8
 		`,
-			r.Status, r.Token, r.LastRequestTime, r.PollIntervalSeconds, r.PKCE.CodeChallenge, r.PKCE.CodeChallengeMethod, r.DeviceCode,
+			r.Status, r.Token, r.LastRequestTime, r.PollIntervalSeconds, r.PKCE.CodeChallenge, r.PKCE.CodeChallengeMethod, deviceCode, status,
 		)
 		if err != nil {
 			return fmt.Errorf("update device token: %v", err)
+		}
+		if status != r.Status {
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return storage.ErrNotFound
+			}
 		}
 		return nil
 	})

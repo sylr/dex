@@ -47,8 +47,7 @@ type ClientAuth struct {
 }
 
 // SecretAuth returns the authentication of a client that presented secret, or
-// no credential when secret is empty. It is for credentials dex stored itself,
-// such as those of a device request.
+// no credential when secret is empty.
 func SecretAuth(id, secret string) ClientAuth {
 	if secret == "" {
 		return ClientAuth{ID: id, Method: ClientAuthNone}

@@ -42,7 +42,7 @@ func TestCreateDeviceAuthorizationUsesInjectedClock(t *testing.T) {
 	}
 
 	resp, ferr := h.createDeviceAuthorization(t.Context(), deviceCodeRequest{
-		clientAuth: grants.SecretAuth("test", ""),
+		clientAuth: grants.SecretAuth("test", "secret"),
 		scopes:     []string{"openid"},
 	})
 	require.Nil(t, ferr)
@@ -53,7 +53,9 @@ func TestCreateDeviceAuthorizationUsesInjectedClock(t *testing.T) {
 	require.NoError(t, err)
 	require.WithinDuration(t, want, req.Expiry, 0)
 
-	token, err := h.Storage.GetDeviceToken(t.Context(), resp.DeviceCode)
+	require.Empty(t, req.ClientSecret)
+	require.NotEqual(t, resp.DeviceCode, req.DeviceCode)
+	token, err := h.Storage.GetDeviceToken(t.Context(), req.DeviceCode)
 	require.NoError(t, err)
 	require.WithinDuration(t, want, token.Expiry, 0)
 	require.WithinDuration(t, fixed, token.LastRequestTime, 0)

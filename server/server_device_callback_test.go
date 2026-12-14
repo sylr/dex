@@ -30,10 +30,16 @@ func TestDeviceCallback(t *testing.T) {
 		state: "XXXX-XXXX",
 		code:  "somecode",
 	}
+	key := storage.DeviceTokenKey("testclient", "devicecode")
+	challenge, err := oauth2.CalculateCodeChallenge(key, oauth2.PKCEMethodS256)
+	if err != nil {
+		t.Fatal(err)
+	}
 	baseAuthCode := storage.AuthCode{
+		PKCE:          storage.PKCE{CodeChallenge: challenge, CodeChallengeMethod: oauth2.PKCEMethodS256},
 		ID:            "somecode",
 		ClientID:      "testclient",
-		RedirectURI:   oauth2.DeviceCallbackURI,
+		RedirectURI:   "/non-root-path" + oauth2.DeviceCallbackURI,
 		Nonce:         "",
 		Scopes:        []string{"openid", "profile", "email"},
 		ConnectorID:   "mock",
@@ -43,14 +49,14 @@ func TestDeviceCallback(t *testing.T) {
 	}
 	baseDeviceRequest := storage.DeviceRequest{
 		UserCode:     "XXXX-XXXX",
-		DeviceCode:   "devicecode",
+		DeviceCode:   key,
 		ClientID:     "testclient",
 		ClientSecret: "",
 		Scopes:       []string{"openid", "profile", "email"},
 		Expiry:       now().Add(5 * time.Minute),
 	}
 	baseDeviceToken := storage.DeviceToken{
-		DeviceCode:          "devicecode",
+		DeviceCode:          key,
 		Status:              oauth2.DeviceTokenPending,
 		Token:               "",
 		Expiry:              now().Add(5 * time.Minute),
@@ -58,6 +64,12 @@ func TestDeviceCallback(t *testing.T) {
 		PollIntervalSeconds: 0,
 	}
 
+	wrongDevice := baseAuthCode
+	wrongDevice.PKCE.CodeChallenge = "another-device"
+	wrongRedirect := baseAuthCode
+	wrongRedirect.RedirectURI = "https://example.com/non-root-path/device/callback"
+	wrongScopes := baseAuthCode
+	wrongScopes.Scopes = append(wrongScopes.Scopes, "offline_access")
 	tests := []struct {
 		testName               string
 		expectedResponseCode   int
@@ -134,7 +146,7 @@ func TestDeviceCallback(t *testing.T) {
 			testAuthCode: baseAuthCode,
 			testDeviceRequest: storage.DeviceRequest{
 				UserCode:   "XXXX-XXXX",
-				DeviceCode: "devicecode",
+				DeviceCode: key,
 				ClientID:   "testclient",
 				Scopes:     []string{"openid", "profile", "email"},
 				Expiry:     now().Add(-5 * time.Minute),
@@ -147,7 +159,7 @@ func TestDeviceCallback(t *testing.T) {
 			testAuthCode: baseAuthCode,
 			testDeviceRequest: storage.DeviceRequest{
 				UserCode:   "ZZZZ-ZZZZ",
-				DeviceCode: "devicecode",
+				DeviceCode: key,
 				Scopes:     []string{"openid", "profile", "email"},
 				Expiry:     now().Add(5 * time.Minute),
 			},
@@ -162,7 +174,7 @@ func TestDeviceCallback(t *testing.T) {
 			testAuthCode: baseAuthCode,
 			testDeviceRequest: storage.DeviceRequest{
 				UserCode:   "XXXX-XXXX",
-				DeviceCode: "devicecode",
+				DeviceCode: key,
 				ClientID:   "otherclient",
 				Scopes:     []string{"openid", "profile", "email"},
 				Expiry:     now().Add(5 * time.Minute),
@@ -203,7 +215,7 @@ func TestDeviceCallback(t *testing.T) {
 			expectedResponseCode: http.StatusBadRequest,
 		},
 		{
-			testName:     "Bad Device Request Secret",
+			testName:     "Legacy device request must restart",
 			values:       baseFormValues,
 			testAuthCode: baseAuthCode,
 			testDeviceRequest: storage.DeviceRequest{
@@ -214,7 +226,7 @@ func TestDeviceCallback(t *testing.T) {
 				Scopes:       []string{"openid", "profile", "email"},
 				Expiry:       now().Add(5 * time.Minute),
 			},
-			expectedResponseCode: http.StatusUnauthorized,
+			expectedResponseCode: http.StatusBadRequest,
 		},
 		{
 			testName:          "Expired Device Token",
@@ -222,7 +234,7 @@ func TestDeviceCallback(t *testing.T) {
 			testAuthCode:      baseAuthCode,
 			testDeviceRequest: baseDeviceRequest,
 			testDeviceToken: storage.DeviceToken{
-				DeviceCode:          "devicecode",
+				DeviceCode:          key,
 				Status:              oauth2.DeviceTokenPending,
 				Token:               "",
 				Expiry:              now().Add(-5 * time.Minute),
@@ -237,13 +249,31 @@ func TestDeviceCallback(t *testing.T) {
 			testAuthCode:      baseAuthCode,
 			testDeviceRequest: baseDeviceRequest,
 			testDeviceToken: storage.DeviceToken{
-				DeviceCode:          "devicecode",
+				DeviceCode:          key,
 				Status:              oauth2.DeviceTokenComplete,
 				Token:               "",
 				Expiry:              now().Add(5 * time.Minute),
 				LastRequestTime:     time.Time{},
 				PollIntervalSeconds: 0,
 			},
+			expectedResponseCode: http.StatusBadRequest,
+		},
+		{
+			testName: "Different device of the same client",
+			values:   baseFormValues, testAuthCode: wrongDevice,
+			testDeviceRequest: baseDeviceRequest, testDeviceToken: baseDeviceToken,
+			expectedResponseCode: http.StatusBadRequest,
+		},
+		{
+			testName: "Different origin with the same callback path",
+			values:   baseFormValues, testAuthCode: wrongRedirect,
+			testDeviceRequest: baseDeviceRequest, testDeviceToken: baseDeviceToken,
+			expectedResponseCode: http.StatusBadRequest,
+		},
+		{
+			testName: "Unexpected scope",
+			values:   baseFormValues, testAuthCode: wrongScopes,
+			testDeviceRequest: baseDeviceRequest, testDeviceToken: baseDeviceToken,
 			expectedResponseCode: http.StatusBadRequest,
 		},
 		{

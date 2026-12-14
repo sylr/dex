@@ -62,10 +62,12 @@ const (
 
 // Device authorization grant poll statuses returned at the token endpoint.
 const (
-	DeviceTokenPending  = "authorization_pending"
-	DeviceTokenComplete = "complete"
-	DeviceTokenSlowDown = "slow_down"
-	DeviceTokenExpired  = "expired_token"
+	DeviceTokenPending     = "authorization_pending"
+	DeviceTokenAuthorizing = "authorizing"
+	DeviceTokenComplete    = "complete"
+	DeviceTokenConsumed    = "consumed"
+	DeviceTokenSlowDown    = "slow_down"
+	DeviceTokenExpired     = "expired_token"
 )
 
 // Special redirect URIs for native and device clients.

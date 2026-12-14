@@ -9,9 +9,9 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -44,7 +44,8 @@ func TestKubernetesFederation(t *testing.T) {
 	kube := newKubeAPI(t)
 	issuer := kube.issuer(t)
 	jwksFile := filepath.Join(t.TempDir(), "jwks.json")
-	require.NoError(t, os.WriteFile(jwksFile, kube.get(t, "/openid/v1/jwks"), 0o600))
+	keys := kube.get(t, "/openid/v1/jwks")
+	require.NoError(t, os.WriteFile(jwksFile, keys, 0o600))
 
 	name := "dex-federation-" + strings.ToLower(rand.Text()[:8])
 	subject := "system:serviceaccount:default:" + name
@@ -60,13 +61,22 @@ func TestKubernetesFederation(t *testing.T) {
 	})
 
 	t.Run("jwksURL with caFile", func(t *testing.T) {
-		// It opens the cluster's keys to anonymous clients while it runs.
-		if !kube.disposable() {
-			t.Skip("the API server is not on a loopback address: not a disposable cluster")
-		}
-		kube.allowAnonymousIssuerDiscovery(t)
+		// Serve the authenticated snapshot locally so this test never has
+		// to change the cluster's anonymous discovery permissions.
+		jwks := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/openid/v1/jwks" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/jwk-set+json")
+			w.Write(keys)
+		}))
+		defer jwks.Close()
+		caFile := filepath.Join(t.TempDir(), "ca.pem")
+		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: jwks.Certificate().Raw})
+		require.NoError(t, os.WriteFile(caFile, cert, 0o600))
 		dex := newFederatedDex(t, "reporting", nil, federation.Credential{
-			Issuer: issuer, Subject: subject, JWKSURL: kube.server + "/openid/v1/jwks", CAFile: kube.caFile(t),
+			Issuer: issuer, Subject: subject, JWKSURL: jwks.URL + "/openid/v1/jwks", CAFile: caFile,
 		})
 		require.Equal(t, http.StatusOK, clientCredentials(t, dex, "reporting", kube.token(t, name, dex.issuerURL.String(), 600)))
 	})
@@ -231,7 +241,6 @@ func otherClusterJWKS(t *testing.T) []byte {
 // such as the one kind writes.
 type kubeAPI struct {
 	server string
-	ca     []byte // PEM
 	client *http.Client
 }
 
@@ -313,7 +322,6 @@ func newKubeAPI(t *testing.T) *kubeAPI {
 	require.True(t, pool.AppendCertsFromPEM(ca))
 	return &kubeAPI{
 		server: strings.TrimSuffix(server, "/"),
-		ca:     ca,
 		client: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}},
@@ -355,17 +363,6 @@ func (k *kubeAPI) deleteLater(t *testing.T, path string) {
 	})
 }
 
-// disposable reports whether the API server listens on a loopback address,
-// as kind's does: the cluster is then taken to be a disposable test cluster.
-func (k *kubeAPI) disposable() bool {
-	u, err := url.Parse(k.server)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(u.Hostname())
-	return u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
-}
-
 func (k *kubeAPI) get(t *testing.T, path string) []byte {
 	t.Helper()
 	status, data := k.do(t, http.MethodGet, path, nil)
@@ -381,13 +378,6 @@ func (k *kubeAPI) issuer(t *testing.T) string {
 	require.NoError(t, json.Unmarshal(k.get(t, "/.well-known/openid-configuration"), &doc))
 	require.NotEmpty(t, doc.Issuer)
 	return doc.Issuer
-}
-
-func (k *kubeAPI) caFile(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "ca.pem")
-	require.NoError(t, os.WriteFile(path, k.ca, 0o600))
-	return path
 }
 
 // createServiceAccount creates a service account in the default namespace,
@@ -493,36 +483,6 @@ func (k *kubeAPI) boundToken(t *testing.T, name, audience string, seconds int, p
 	}
 	require.NoError(t, json.Unmarshal(data, &tr))
 	return tr.Status.Token
-}
-
-// allowAnonymousIssuerDiscovery lets unauthenticated clients read the
-// cluster's discovery document and keys, as dex does, until the test ends.
-func (k *kubeAPI) allowAnonymousIssuerDiscovery(t *testing.T) {
-	t.Helper()
-	name := "dex-federation-discovery-" + strings.ToLower(rand.Text()[:8])
-	path := "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings"
-	status, data := k.do(t, http.MethodPost, path, map[string]any{
-		"apiVersion": "rbac.authorization.k8s.io/v1",
-		"kind":       "ClusterRoleBinding",
-		"metadata":   map[string]any{"name": name},
-		"roleRef":    map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "system:service-account-issuer-discovery"},
-		"subjects":   []map[string]any{{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:unauthenticated"}},
-	})
-	require.Equal(t, http.StatusCreated, status, "create cluster role binding: %s", data)
-	k.deleteLater(t, path+"/"+name)
-
-	// Wait for the authorizer to see the binding.
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(k.ca)
-	anonymous := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
-	require.Eventually(t, func() bool {
-		resp, err := anonymous.Get(k.server + "/openid/v1/jwks")
-		if err != nil {
-			return false
-		}
-		resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
-	}, 30*time.Second, 200*time.Millisecond, "anonymous access to the cluster's keys")
 }
 
 // rsaJWK returns the public members of a new RSA key.

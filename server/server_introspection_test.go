@@ -62,7 +62,7 @@ func mockTestStorage(t *testing.T, s storage.Storage) {
 		Nonce:         "foo",
 		ClientID:      "test",
 		ConnectorID:   "test",
-		Scopes:        []string{"openid", "email", "profile"},
+		Scopes:        []string{"openid", "email", "profile", "groups"},
 		CreatedAt:     time.Now().UTC().Round(time.Millisecond),
 		LastUsed:      time.Now().UTC().Round(time.Millisecond),
 		Claims: storage.Claims{
@@ -456,4 +456,43 @@ func TestHandleIntrospectTypedAccessToken(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
 	require.Equal(t, true, resp["active"], "body: %s", rr.Body.String())
 	require.Equal(t, "access_token", resp["token_use"])
+}
+
+func TestRefreshIntrospectionGrantedClaims(t *testing.T) {
+	ts, s := newTestServer(t, nil)
+	defer ts.Close()
+	mockTestStorage(t, s.storage)
+	token, err := internal.Marshal(&internal.RefreshToken{RefreshId: "test", Token: "bar"})
+	require.NoError(t, err)
+	for _, scope := range []string{"openid", "profile", "email", "groups"} {
+		t.Run(scope, func(t *testing.T) {
+			require.NoError(t, s.storage.UpdateRefreshToken(t.Context(), "test", func(r storage.RefreshToken) (storage.RefreshToken, error) {
+				r.Scopes = []string{scope}
+				r.Claims.PreferredUsername = "jane"
+				r.Claims.Picture = "https://example.com/avatar"
+				return r, nil
+			}))
+			data := url.Values{"token": {token}}
+			req := httptest.NewRequest(http.MethodPost, s.issuerURL.JoinPath("token", "introspect").String(), bytes.NewBufferString(data.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.SetBasicAuth("test", "barfoo")
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code)
+			var result struct {
+				Active   bool
+				Username string
+				Extra    introspection.IntrospectionExtra `json:"ext"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &result))
+			require.True(t, result.Active)
+			require.Equal(t, scope == "profile", result.Username != "")
+			require.Equal(t, scope == "profile", result.Extra.PreferredUsername != "")
+			require.Equal(t, scope == "profile", result.Extra.Name != "")
+			require.Equal(t, scope == "profile", result.Extra.Picture != "")
+			require.Equal(t, scope == "email", result.Extra.Email != "")
+			require.Equal(t, scope == "email", result.Extra.EmailVerified != nil)
+			require.Equal(t, scope == "groups", len(result.Extra.Groups) > 0)
+		})
+	}
 }

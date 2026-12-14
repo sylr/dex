@@ -3,9 +3,14 @@ package sql
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 )
 
 func (c *conn) migrate() (int, error) {
+	return c.migrateWith(migrations)
+}
+
+func (c *conn) migrateWith(migrations []migration) (int, error) {
 	_, err := c.Exec(`
 		create table if not exists migrations (
 			num integer not null,
@@ -52,6 +57,12 @@ func (c *conn) migrate() (int, error) {
 				}
 			}
 
+			for _, column := range m.columns {
+				if err := column.ensure(tx); err != nil {
+					return fmt.Errorf("migration %d adding %s.%s: %w", migrationNum, column.table, column.name, err)
+				}
+			}
+
 			q := `insert into migrations (num, at) values ($1, now());`
 			if _, err := tx.Exec(q, migrationNum); err != nil {
 				return fmt.Errorf("update migration table: %v", err)
@@ -70,8 +81,44 @@ func (c *conn) migrate() (int, error) {
 	return i, nil
 }
 
+// migrationColumn describes an additive change that may already be present
+// on one upgrade path. Identifiers and types are constants in this file.
+type migrationColumn struct {
+	table, name, definition string
+}
+
+func (col migrationColumn) ensure(tx *trans) error {
+	// Checking result metadata works across SQLite, PostgreSQL and MySQL
+	// without relying on dialect-specific ADD COLUMN IF NOT EXISTS syntax.
+	rows, err := tx.Query("select * from " + col.table + " where 1 = 0")
+	if err != nil {
+		return err
+	}
+	names, err := rows.Columns()
+	closeErr := rows.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if slices.Contains(names, col.name) {
+		return nil
+	}
+	_, err = tx.Exec("alter table " + col.table + " add column " + col.name + " " + col.definition)
+	return err
+}
+
+var pictureColumns = []migrationColumn{
+	{"auth_code", "claims_picture", "text not null default ''"},
+	{"auth_request", "claims_picture", "text not null default ''"},
+	{"refresh_token", "claims_picture", "text not null default ''"},
+	{"user_identity", "claims_picture", "text not null default ''"},
+}
+
 type migration struct {
-	stmts []string
+	stmts   []string
+	columns []migrationColumn
 
 	// If flavor is nil the migration will take place for all database backend flavors.
 	// If specified, only for that corresponding flavor, in that case stmts can be written
@@ -507,9 +554,9 @@ var migrations = []migration{
 			`alter table auth_code add column session_id text not null default '';`,
 		},
 	},
-	{
-		stmts: []string{
-			`alter table auth_session add column connector_data bytea;`,
-		},
-	},
+	// v2.46+sylr added pictures in the same slot where upstream added
+	// connector_data. Keep both migration numbers and reconcile either
+	// history before recording the second step.
+	{columns: pictureColumns},
+	{columns: append(slices.Clone(pictureColumns), migrationColumn{"auth_session", "connector_data", "bytea"})},
 }

@@ -2,6 +2,10 @@ package google
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -11,6 +15,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/go-jose/go-jose/v4"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1112,4 +1120,53 @@ func TestCredentialTypeRejectsOtherUniverse(t *testing.T) {
 	// Nested source credentials are checked too.
 	_, err = loadCredentials([]byte(`{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"type":"authorized_user","universe_domain":"example.goog"}}`), nil)
 	assert.ErrorContains(t, err, "universe")
+}
+
+func TestRequiredGroupsIndependentOfScopes(t *testing.T) {
+	const group = "groups_1@dexidp.com"
+	_, err := newConnector(&Config{Groups: []string{group}})
+	require.ErrorContains(t, err, "domainToAdminEmail")
+
+	srv := testSetup()
+	defer srv.Close()
+	dir, err := admin.NewService(t.Context(), option.WithoutAuthentication(), option.WithEndpoint(srv.URL))
+	require.NoError(t, err)
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, nil)
+	require.NoError(t, err)
+	data, err := json.Marshal(map[string]any{
+		"iss": issuerURL, "sub": "user_2", "email": "user_2@dexidp.com", "email_verified": true,
+		"aud": "test", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	require.NoError(t, err)
+	sig, err := signer.Sign(data)
+	require.NoError(t, err)
+	raw, err := sig.CompactSerialize()
+	require.NoError(t, err)
+	token := (&oauth2.Token{}).WithExtra(map[string]any{"id_token": raw})
+	c := &googleConnector{
+		logger:             slog.New(slog.DiscardHandler),
+		domainToAdminEmail: map[string]string{"*": "admin@dexidp.com"},
+		adminSrv:           map[string]*admin.Service{"*": dir},
+		verifier: oidc.NewVerifier(issuerURL, &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{key.Public()}},
+			&oidc.Config{ClientID: "test", SupportedSigningAlgs: []string{"ES256"}}),
+	}
+	for _, requestGroups := range []bool{false, true} {
+		scopes := connector.Scopes{Groups: requestGroups}
+		c.groups = []string{group}
+		identity, err := c.createIdentity(t.Context(), connector.Identity{}, scopes, token)
+		require.NoError(t, err)
+		if requestGroups {
+			require.Equal(t, []string{group}, identity.Groups)
+		} else {
+			require.Empty(t, identity.Groups)
+		}
+
+		// Refresh must check the current membership even with a previous identity.
+		c.groups = []string{"groups_2@dexidp.com"}
+		_, err = c.createIdentity(t.Context(), identity, scopes, token)
+		require.ErrorContains(t, err, "not in any of the required groups")
+	}
 }

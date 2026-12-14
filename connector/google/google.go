@@ -52,8 +52,7 @@ type Config struct {
 	Groups []string `json:"groups"`
 
 	// Optional path to service account json
-	// If nonempty, and groups claim is made, will use authentication from file to
-	// check groups with the admin directory api
+	// Used for Directory API lookups for both group admission and group claims.
 	ServiceAccountFilePath string `json:"serviceAccountFilePath"`
 
 	// Deprecated: Use DomainToAdminEmail
@@ -89,6 +88,9 @@ func (c *Config) Open(id string, logger *slog.Logger) (conn connector.Connector,
 		}
 
 		c.DomainToAdminEmail[wildcardDomainToAdminEmail] = c.AdminEmail
+	}
+	if len(c.Groups) > 0 && len(c.DomainToAdminEmail) == 0 {
+		return nil, errors.New("required groups need the domainToAdminEmail option to be configured")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -293,7 +295,9 @@ func (c *googleConnector) createIdentity(ctx context.Context, identity connector
 	}
 
 	var groups []string
-	if s.Groups && len(c.adminSrv) > 0 {
+	// Group membership controls admission at login and refresh. The requested
+	// scope only controls whether to return the memberships to the client.
+	if len(c.groups) > 0 || (s.Groups && len(c.adminSrv) > 0) {
 		checkedGroups := make(map[string]struct{})
 		groups, err = c.getGroups(claims.Email, c.fetchTransitiveGroupMembership, checkedGroups)
 		if err != nil {
@@ -305,6 +309,9 @@ func (c *googleConnector) createIdentity(ctx context.Context, identity connector
 			if len(groups) == 0 {
 				return identity, fmt.Errorf("google: user %q is not in any of the required groups", claims.Username)
 			}
+		}
+		if !s.Groups {
+			groups = nil
 		}
 	}
 
